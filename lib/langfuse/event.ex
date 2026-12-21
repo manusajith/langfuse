@@ -29,13 +29,13 @@ defmodule Langfuse.Event do
 
   """
 
-  alias Langfuse.{Ingestion, Span, Trace}
+  alias Langfuse.{Observation, OTLP, Trace}
 
   @typedoc "Log level for the observation."
   @type level :: :debug | :default | :warning | :error
 
   @typedoc "Valid parent types for an event."
-  @type parent :: Trace.t() | Span.t()
+  @type parent :: Langfuse.parent()
 
   @typedoc """
   An event struct containing all event attributes.
@@ -46,6 +46,8 @@ defmodule Langfuse.Event do
   @type t :: %__MODULE__{
           id: String.t(),
           trace_id: String.t(),
+          trace: Trace.t(),
+          root_id: String.t(),
           parent_observation_id: String.t() | nil,
           name: String.t(),
           start_time: DateTime.t(),
@@ -57,10 +59,12 @@ defmodule Langfuse.Event do
           version: String.t() | nil
         }
 
-  @enforce_keys [:id, :trace_id, :name, :start_time]
+  @enforce_keys [:id, :trace_id, :trace, :root_id, :name, :start_time]
   defstruct [
     :id,
     :trace_id,
+    :trace,
+    :root_id,
     :parent_observation_id,
     :name,
     :start_time,
@@ -73,10 +77,10 @@ defmodule Langfuse.Event do
   ]
 
   @doc """
-  Creates a new event and enqueues it for ingestion.
+  Creates a new event.
 
-  The event is created as a child of the given parent (trace or span).
-  It is immediately queued for asynchronous delivery to Langfuse.
+  The event is created as a child of the given trace, span or generation.
+  It is exported immediately.
 
   Events are immutable after creation; there is no update function.
 
@@ -94,12 +98,12 @@ defmodule Langfuse.Event do
 
   ## Examples
 
-      iex> trace = Langfuse.Trace.new(name: "test", id: "trace-1")
+      iex> trace = Langfuse.Trace.new(name: "test", id: "0123456789abcdef0123456789abcdef")
       iex> event = Langfuse.Event.new(trace, name: "user-click")
       iex> event.name
       "user-click"
       iex> event.trace_id
-      "trace-1"
+      "0123456789abcdef0123456789abcdef"
 
       iex> trace = Langfuse.Trace.new(name: "test")
       iex> event = Langfuse.Event.new(trace,
@@ -115,14 +119,17 @@ defmodule Langfuse.Event do
   @spec new(parent(), keyword()) :: t()
   def new(parent, opts) do
     name = Keyword.fetch!(opts, :name)
-    {trace_id, parent_observation_id} = extract_parent_ids(parent)
+    id = OTLP.id(opts[:id], 8)
+    {trace, root_id, parent_id} = Observation.context(parent, id)
 
     event = %__MODULE__{
-      id: opts[:id] || generate_id(),
-      trace_id: trace_id,
-      parent_observation_id: parent_observation_id,
+      id: id,
+      root_id: root_id,
+      trace_id: trace.id,
+      trace: trace,
+      parent_observation_id: parent_id,
       name: name,
-      start_time: opts[:start_time] || DateTime.utc_now(),
+      start_time: opts[:start_time] || trace.root_start_time || DateTime.utc_now(),
       input: opts[:input],
       output: opts[:output],
       metadata: opts[:metadata],
@@ -131,7 +138,7 @@ defmodule Langfuse.Event do
       version: opts[:version]
     }
 
-    enqueue_event(event)
+    OTLP.enqueue(event, :event)
     event
   end
 
@@ -141,9 +148,9 @@ defmodule Langfuse.Event do
   ## Examples
 
       iex> trace = Langfuse.Trace.new(name: "test")
-      iex> event = Langfuse.Event.new(trace, name: "click", id: "event-123")
+      iex> event = Langfuse.Event.new(trace, name: "click", id: "0123456789abcdef")
       iex> Langfuse.Event.get_id(event)
-      "event-123"
+      "0123456789abcdef"
 
   """
   @spec get_id(t()) :: String.t()
@@ -154,55 +161,12 @@ defmodule Langfuse.Event do
 
   ## Examples
 
-      iex> trace = Langfuse.Trace.new(name: "test", id: "trace-456")
+      iex> trace = Langfuse.Trace.new(name: "test", id: "0123456789abcdef0123456789abcdef")
       iex> event = Langfuse.Event.new(trace, name: "click")
       iex> Langfuse.Event.get_trace_id(event)
-      "trace-456"
+      "0123456789abcdef0123456789abcdef"
 
   """
   @spec get_trace_id(t()) :: String.t()
   def get_trace_id(%__MODULE__{trace_id: trace_id}), do: trace_id
-
-  defp extract_parent_ids(%Trace{id: trace_id}), do: {trace_id, nil}
-  defp extract_parent_ids(%Span{trace_id: trace_id, id: id}), do: {trace_id, id}
-
-  defp enqueue_event(event) do
-    ingestion_event = %{
-      id: generate_id(),
-      type: "event-create",
-      timestamp: DateTime.to_iso8601(DateTime.utc_now()),
-      body: to_body(event)
-    }
-
-    Ingestion.enqueue(ingestion_event)
-  end
-
-  defp to_body(event) do
-    %{
-      id: event.id,
-      traceId: event.trace_id,
-      name: event.name,
-      startTime: DateTime.to_iso8601(event.start_time)
-    }
-    |> maybe_put(:parentObservationId, event.parent_observation_id)
-    |> maybe_put(:input, event.input)
-    |> maybe_put(:output, event.output)
-    |> maybe_put(:metadata, event.metadata)
-    |> maybe_put(:level, event.level && level_to_string(event.level))
-    |> maybe_put(:statusMessage, event.status_message)
-    |> maybe_put(:version, event.version)
-    |> maybe_put(:environment, Langfuse.Config.get(:environment))
-  end
-
-  defp level_to_string(:debug), do: "DEBUG"
-  defp level_to_string(:default), do: "DEFAULT"
-  defp level_to_string(:warning), do: "WARNING"
-  defp level_to_string(:error), do: "ERROR"
-
-  defp maybe_put(map, _key, nil), do: map
-  defp maybe_put(map, key, value), do: Map.put(map, key, value)
-
-  defp generate_id do
-    Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
-  end
 end

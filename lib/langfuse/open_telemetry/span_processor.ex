@@ -2,353 +2,253 @@ defmodule Langfuse.OpenTelemetry.SpanProcessor do
   @moduledoc """
   OpenTelemetry span processor that exports spans to Langfuse.
 
-  This module implements the `:otel_span_processor` behaviour, intercepting
-  OpenTelemetry spans and converting them to Langfuse observations. Spans are
-  automatically categorized as traces, spans, or generations based on their
-  attributes.
+  Exports one complete v4 observation per sampled, finished span. The processor maps
+  GenAI conventions to generations unless the span specifies an observation
+  type. Legacy trace I/O is used only as a fallback on the root observation.
 
-  ## Setup
+      config :opentelemetry, processors: [Langfuse.OpenTelemetry.processor_config()]
 
-  Add the processor to your OpenTelemetry SDK configuration:
+  To propagate context, set `langfuse.trace.name`, `langfuse.trace.tags`,
+  `langfuse.trace.metadata.<key>`, user/session IDs, version, release or
+  environment or supported `langfuse.experiment.*` keys in OTEL baggage before starting the spans. Only use baggage
+  for values safe to send across service boundaries.
 
-      # In config/runtime.exs
-      config :opentelemetry,
-        processors: [
-          {:otel_batch_processor, %{}},
-          {Langfuse.OpenTelemetry.SpanProcessor, %{}}
-        ]
+  Unmapped attributes are dropped by default. Explicitly opt in by exact key:
 
-  Or programmatically:
+      Langfuse.OpenTelemetry.processor_config(unmapped_attribute_allowlist: ["http.method"])
 
-      :otel_batch_processor.set_exporter(:otel_exporter_otlp)
-      Langfuse.OpenTelemetry.SpanProcessor.start_link()
+  Only allow values safe to send; masking is configurable and may be disabled.
+  Experiment fields (including metadata and expected output) and allowlisted
+  attributes use the configured masking rules before export.
 
-  ## Span to Observation Mapping
-
-  OpenTelemetry spans are converted to Langfuse observations based on attributes:
-
-    * Spans with `gen_ai.*` or `model` attributes become **generations**
-    * Root spans (no parent) create a new **trace** + root **span**
-    * Child spans become nested **spans** under their parent
-
-  ## Attribute Mapping
-
-  The processor maps OpenTelemetry attributes to Langfuse fields following
-  the GenAI semantic conventions. See `Langfuse.OpenTelemetry.AttributeMapper`
-  for the complete mapping reference.
-
-  ## Configuration
-
-  The processor accepts these options in its config map:
-
-    * `:enabled` - Whether to process spans (default: true)
-    * `:filter_fn` - Optional function `(span) -> boolean` to filter spans
-
-  ## Example
-
-      # Filter to only process LLM-related spans
-      config :opentelemetry,
-        processors: [
-          {Langfuse.OpenTelemetry.SpanProcessor, %{
-            filter_fn: fn span ->
-              attrs = elem(span, 7)
-              Map.has_key?(attrs, "gen_ai.request.model")
-            end
-          }}
-        ]
-
+  Do not also export the same spans directly to Langfuse.
   """
 
-  @behaviour :otel_span_processor
-
-  alias Langfuse.Ingestion
+  require Logger
+  alias Langfuse.{Ingestion, Masking, OTLP}
   alias Langfuse.OpenTelemetry.AttributeMapper
 
   @typedoc "Processor configuration options."
   @type config :: %{
           optional(:enabled) => boolean(),
-          optional(:filter_fn) => (term() -> boolean())
+          optional(:filter_fn) => (term() -> boolean()),
+          optional(:unmapped_attribute_allowlist) => [String.t()]
         }
 
-  @doc false
-  def start_link(config \\ %{}) do
-    :otel_span_processor.start_link(__MODULE__, config)
-  end
+  if Code.ensure_loaded?(:otel_span_processor) do
+    @behaviour :otel_span_processor
+    @baggage_keys ~w(langfuse.user.id user.id langfuse.session.id session.id gen_ai.conversation.id
+                   langfuse.trace.name langfuse.trace.tags langfuse.version langfuse.release langfuse.environment)
 
-  @impl :otel_span_processor
-  def on_start(_ctx, span, _config) do
-    span
-  end
+    require Record
 
-  @impl :otel_span_processor
-  def on_end(span, config) do
-    if config[:enabled] == false do
-      :dropped
-    else
-      case should_process?(span, config) do
-        true ->
-          process_span(span)
-          true
+    Record.defrecordp(
+      :span,
+      Record.extract(:span, from_lib: "opentelemetry/include/otel_span.hrl")
+    )
 
-        false ->
-          :dropped
+    def on_start(ctx, span(attributes: attrs) = record, config) when is_map(ctx) do
+      if disabled?(config) do
+        record
+      else
+        existing_keys = MapSet.new(:otel_attributes.map(attrs), fn {key, _} -> to_string(key) end)
+
+        inherited =
+          for {key, {value, _}} <- :otel_baggage.get_all(ctx),
+              key in @baggage_keys or AttributeMapper.experiment_key?(key) or
+                String.starts_with?(key, "langfuse.trace.metadata."),
+              not MapSet.member?(existing_keys, key),
+              into: %{},
+              do: {key, value}
+
+        span(record, attributes: :otel_attributes.set(inherited, attrs))
       end
+    rescue
+      error in [
+        ArgumentError,
+        FunctionClauseError,
+        BadMapError,
+        KeyError,
+        Protocol.UndefinedError
+      ] ->
+        Logger.warning("Langfuse on_start skipped baggage: #{inspect(error.__struct__)}")
+        record
     end
   end
 
-  @impl :otel_span_processor
+  def on_start(_, record, _), do: record
+
+  def on_end(span, config) do
+    if not disabled?(config) and sampled?(span) and should_process?(span, config) do
+      process_span(normalize_span(span), config)
+    else
+      true
+    end
+  rescue
+    error ->
+      Logger.warning("Langfuse on_end skipped span: #{inspect(error.__struct__)}")
+      true
+  catch
+    kind, _ ->
+      Logger.warning("Langfuse on_end skipped span: #{kind}")
+      true
+  end
+
+  if Code.ensure_loaded?(:otel_span_processor) do
+    defp sampled?(span(trace_flags: flags)), do: sampled_flags?(flags)
+  end
+
+  defp sampled?(tuple) when tuple_size(tuple) == 13, do: sampled_flags?(elem(tuple, 2))
+  defp sampled?(_), do: true
+  defp sampled_flags?(flags), do: is_integer(flags) and Bitwise.band(flags, 1) == 1
+
   def force_flush(_config) do
     Ingestion.flush()
-    :ok
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  defp disabled?(config) do
+    config[:enabled] == false or Process.get({Ingestion, :exporting}, false)
   end
 
   defp should_process?(span, config) do
     case config[:filter_fn] do
       nil -> true
-      fun when is_function(fun, 1) -> fun.(span)
+      fun when is_function(fun, 1) -> fun.(span) == true
       _ -> true
     end
   end
 
-  defp process_span(span) do
-    {trace_id, span_id, parent_span_id, name, _kind, start_time, end_time, attributes, _events,
-     _links, status, _is_recording} = normalize_span(span)
-
-    trace_id_hex = format_trace_id(trace_id)
-    span_id_hex = format_span_id(span_id)
-    parent_span_id_hex = format_span_id(parent_span_id)
-
-    mapped_attrs = AttributeMapper.map_attributes(attributes)
-    is_generation = generation?(attributes, mapped_attrs)
-    is_root = is_nil(parent_span_id) or parent_span_id == 0
-
-    if is_root do
-      create_trace_event(trace_id_hex, name, mapped_attrs, start_time)
-    end
-
-    if is_generation do
-      create_generation_event(
-        trace_id_hex,
-        span_id_hex,
-        parent_span_id_hex,
-        name,
-        mapped_attrs,
-        start_time,
-        end_time,
-        status
-      )
-    else
-      create_span_event(
-        trace_id_hex,
-        span_id_hex,
-        parent_span_id_hex,
-        name,
-        mapped_attrs,
-        start_time,
-        end_time,
-        status
-      )
+  if Code.ensure_loaded?(:otel_span_processor) do
+    defp normalize_span(
+           span(
+             trace_id: trace,
+             span_id: id,
+             parent_span_id: parent,
+             name: name,
+             kind: kind,
+             start_time: start,
+             end_time: stop,
+             attributes: attrs,
+             status: status
+           )
+         )
+         when is_integer(start) and is_integer(stop) do
+      {trace, id, parent, name, kind, :opentelemetry.timestamp_to_nano(start),
+       :opentelemetry.timestamp_to_nano(stop), :otel_attributes.map(attrs), status}
     end
   end
 
-  defp normalize_span(span) when is_tuple(span) do
-    case tuple_size(span) do
-      12 ->
-        span
+  defp normalize_span({trace, id, parent, name, kind, start, stop, attrs, _, _, status, _}) do
+    {trace, id, parent, name, kind, start, stop, attrs, status}
+  end
 
-      13 ->
-        {trace_id, span_id, _trace_flags, _trace_state, parent_span_id, name, kind, start_time,
-         end_time, attributes, events, links, status} = span
-
-        {trace_id, span_id, parent_span_id, name, kind, start_time, end_time, attributes, events,
-         links, status, true}
-
-      _ ->
-        nil
-    end
+  defp normalize_span({trace, id, _, _, parent, name, kind, start, stop, attrs, _, _, status}) do
+    {trace, id, parent, name, kind, start, stop, attrs, status}
   end
 
   defp normalize_span(_), do: nil
 
-  defp generation?(attributes, mapped_attrs) do
-    Map.has_key?(mapped_attrs, :model) or
-      has_genai_attribute?(attributes)
-  end
+  @kinds %{internal: 1, server: 2, client: 3, producer: 4, consumer: 5}
 
-  defp has_genai_attribute?(attributes) when is_map(attributes) do
-    Enum.any?(attributes, fn {key, _value} ->
-      key_str = to_string(key)
-      String.starts_with?(key_str, "gen_ai.") or String.starts_with?(key_str, "llm.")
-    end)
-  end
+  defguardp valid_span_id(id) when is_integer(id) and id in 1..0xFFFFFFFFFFFFFFFF
+  defguardp valid_time(time) when (is_integer(time) and time > 0) or is_struct(time, DateTime)
 
-  defp has_genai_attribute?(_), do: false
+  defp process_span({trace, id, parent, name, kind, start, stop, attrs, status}, config)
+       when trace in 1..0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF and valid_span_id(id) and
+              (parent in [nil, :undefined, 0] or valid_span_id(parent)) and
+              valid_time(start) and valid_time(stop) and is_map(attrs) do
+    root? = parent in [nil, :undefined, 0]
+    name = to_string(name)
+    mapped = AttributeMapper.map_attributes(attrs, config[:unmapped_attribute_allowlist])
+    {status, mapped} = status(status, mapped)
 
-  defp create_trace_event(trace_id, name, attrs, start_time) do
-    event = %{
-      id: generate_id(),
-      type: "trace-create",
-      timestamp: DateTime.to_iso8601(DateTime.utc_now()),
-      body:
-        %{
-          id: trace_id,
-          name: attrs[:trace_name] || name,
-          timestamp: format_timestamp(start_time)
-        }
-        |> maybe_put(:userId, attrs[:user_id])
-        |> maybe_put(:sessionId, attrs[:session_id])
-        |> maybe_put(:metadata, attrs[:trace_metadata])
-        |> maybe_put(:tags, attrs[:tags])
-        |> maybe_put(:public, attrs[:public])
-        |> maybe_put(:input, attrs[:trace_input])
-        |> maybe_put(:output, attrs[:trace_output])
-        |> maybe_put(:version, attrs[:version])
-        |> maybe_put(:release, attrs[:release])
-        |> maybe_put(:environment, attrs[:environment] || Langfuse.Config.get(:environment))
+    attributes =
+      mapped
+      |> Map.put(:root?, root?)
+      |> Map.put_new(:trace_name, if(root?, do: name))
+      |> Map.put_new_lazy(:observation_type, fn -> inferred_type(mapped, attrs) end)
+      |> OTLP.observation_attributes(mask_extras(mapped[:extra_attributes]))
+
+    span = %{
+      traceId: hex(trace, 32),
+      spanId: hex(id, 16),
+      name: name,
+      kind: Map.get(@kinds, kind, 1),
+      startTimeUnixNano: nanos(start),
+      endTimeUnixNano: nanos(stop),
+      status: status,
+      attributes: attributes
     }
 
-    Ingestion.enqueue(event)
+    span = if root?, do: span, else: Map.put(span, :parentSpanId, hex(parent, 16))
+    Ingestion.enqueue(%{type: "otlp", scope: "langfuse-elixir", body: span})
+    true
   end
 
-  defp create_span_event(
-         trace_id,
-         span_id,
-         parent_span_id,
-         name,
-         attrs,
-         start_time,
-         end_time,
-         status
-       ) do
-    {level, status_message} = map_status(status)
-
-    event = %{
-      id: generate_id(),
-      type: "span-create",
-      timestamp: DateTime.to_iso8601(DateTime.utc_now()),
-      body:
-        %{
-          id: span_id,
-          traceId: trace_id,
-          name: name,
-          startTime: format_timestamp(start_time)
-        }
-        |> maybe_put(
-          :parentObservationId,
-          if(parent_span_id != "0000000000000000", do: parent_span_id)
-        )
-        |> maybe_put(:endTime, format_timestamp(end_time))
-        |> maybe_put(:input, attrs[:input])
-        |> maybe_put(:output, attrs[:output])
-        |> maybe_put(:metadata, attrs[:metadata])
-        |> maybe_put(:level, level)
-        |> maybe_put(:statusMessage, status_message || attrs[:status_message])
-        |> maybe_put(:version, attrs[:version])
-        |> maybe_put(:environment, attrs[:environment] || Langfuse.Config.get(:environment))
-    }
-
-    Ingestion.enqueue(event)
+  defp process_span(_, _) do
+    Logger.warning("Langfuse on_end skipped invalid span")
+    true
   end
 
-  defp create_generation_event(
-         trace_id,
-         span_id,
-         parent_span_id,
-         name,
-         attrs,
-         start_time,
-         end_time,
-         status
-       ) do
-    {level, status_message} = map_status(status)
+  defp mask_extras(nil), do: %{}
 
-    event = %{
-      id: generate_id(),
-      type: "generation-create",
-      timestamp: DateTime.to_iso8601(DateTime.utc_now()),
-      body:
-        %{
-          id: span_id,
-          traceId: trace_id,
-          name: name,
-          startTime: format_timestamp(start_time)
-        }
-        |> maybe_put(
-          :parentObservationId,
-          if(parent_span_id != "0000000000000000", do: parent_span_id)
-        )
-        |> maybe_put(:endTime, format_timestamp(end_time))
-        |> maybe_put(:model, attrs[:model])
-        |> maybe_put(:modelParameters, attrs[:model_parameters])
-        |> maybe_put(:input, attrs[:input])
-        |> maybe_put(:output, attrs[:output])
-        |> maybe_put(:usage, format_usage(attrs[:usage]))
-        |> maybe_put(:metadata, attrs[:metadata])
-        |> maybe_put(:level, level)
-        |> maybe_put(:statusMessage, status_message || attrs[:status_message])
-        |> maybe_put(:promptName, attrs[:prompt_name])
-        |> maybe_put(:promptVersion, attrs[:prompt_version])
-        |> maybe_put(:completionStartTime, attrs[:completion_start_time])
-        |> maybe_put(:version, attrs[:version])
-        |> maybe_put(:environment, attrs[:environment] || Langfuse.Config.get(:environment))
-    }
-
-    Ingestion.enqueue(event)
+  defp mask_extras(extras) do
+    extras
+    |> Enum.group_by(fn {key, _} -> metadata_prefix(key) end)
+    |> Enum.reduce(%{}, &mask_group/2)
   end
 
-  defp map_status({:status, :unset, _}), do: {nil, nil}
-  defp map_status({:status, :ok, _}), do: {nil, nil}
-  defp map_status({:status, :error, message}), do: {"ERROR", to_string(message)}
-  defp map_status(:undefined), do: {nil, nil}
-  defp map_status(nil), do: {nil, nil}
-  defp map_status(_), do: {nil, nil}
+  defp mask_group({prefix, entries}, acc) do
+    values =
+      Map.new(entries, fn {key, value} -> {String.replace_prefix(key, prefix, ""), value} end)
 
-  defp format_usage(nil), do: nil
+    case Masking.mask(values) do
+      masked when is_map(masked) and not is_struct(masked) ->
+        for {key, value} <- masked,
+            Map.has_key?(values, key),
+            into: acc,
+            do: {prefix <> key, value}
 
-  defp format_usage(usage) when is_map(usage) do
-    usage
-    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
-    |> Enum.into(%{})
-    |> case do
-      empty when map_size(empty) == 0 -> nil
-      usage_map -> usage_map
+      _ ->
+        acc
     end
   end
 
-  defp format_trace_id(trace_id) when is_integer(trace_id) do
-    trace_id
-    |> Integer.to_string(16)
-    |> String.downcase()
-    |> String.pad_leading(32, "0")
+  defp metadata_prefix("langfuse.experiment.metadata." <> _), do: "langfuse.experiment.metadata."
+
+  defp metadata_prefix("langfuse.experiment.item.metadata." <> _),
+    do: "langfuse.experiment.item.metadata."
+
+  defp metadata_prefix(_), do: ""
+
+  defp inferred_type(%{model: _}, _), do: "generation"
+
+  defp inferred_type(_, raw) do
+    if Enum.any?(raw, fn {key, _} -> String.starts_with?(to_string(key), ["gen_ai.", "llm."]) end),
+       do: "generation",
+       else: "span"
   end
 
-  defp format_trace_id(_), do: generate_id() <> generate_id()
+  defp status({:status, :ok, _}, attrs), do: {%{code: 1}, attrs}
 
-  defp format_span_id(span_id) when is_integer(span_id) and span_id > 0 do
-    span_id
-    |> Integer.to_string(16)
-    |> String.downcase()
-    |> String.pad_leading(16, "0")
+  defp status({:status, :error, message}, attrs) do
+    attrs = Map.put(attrs, :level, "ERROR")
+
+    if message in [nil, :undefined, ""] do
+      {%{code: 2}, attrs}
+    else
+      message = to_string(message)
+      {%{code: 2, message: Masking.mask(message)}, Map.put(attrs, :status_message, message)}
+    end
   end
 
-  defp format_span_id(_), do: nil
+  defp status(_, attrs), do: {%{code: 0}, attrs}
 
-  defp format_timestamp(nil), do: nil
+  defp hex(id, width),
+    do: id |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(width, "0")
 
-  defp format_timestamp(timestamp) when is_integer(timestamp) do
-    timestamp
-    |> DateTime.from_unix!(:nanosecond)
-    |> DateTime.to_iso8601()
-  end
-
-  defp format_timestamp(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
-  defp format_timestamp(_), do: nil
-
-  defp maybe_put(map, _key, nil), do: map
-  defp maybe_put(map, _key, val) when val == %{}, do: map
-  defp maybe_put(map, key, value), do: Map.put(map, key, value)
-
-  defp generate_id do
-    Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
-  end
+  defp nanos(%DateTime{} = time), do: time |> DateTime.to_unix(:nanosecond) |> nanos()
+  defp nanos(time), do: Integer.to_string(time)
 end

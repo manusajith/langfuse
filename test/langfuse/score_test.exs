@@ -4,25 +4,125 @@ defmodule Langfuse.ScoreTest do
   alias Langfuse.{Generation, Score, Span, Trace}
   import Langfuse.Test.Helpers
 
+  test "session corrections never enter the batch" do
+    opts = [name: "fix", data_type: :correction, value: "corrected"]
+
+    assert {{:error, :invalid_score}, []} =
+             capture_events(fn -> Score.score_session("s", opts) end)
+  end
+
+  describe "free-text masking" do
+    setup do
+      previous = Application.get_env(:langfuse, :masking, [])
+      on_exit(fn -> Application.put_env(:langfuse, :masking, previous) end)
+      :ok
+    end
+
+    test "rejects invalid masked values before enqueue" do
+      for {type, masked} <- [
+            text: "",
+            text: String.duplicate("😀", 251),
+            correction: nil,
+            correction: <<255>>
+          ] do
+        Application.put_env(:langfuse, :masking, enabled: true, mask_fn: fn _ -> masked end)
+
+        assert {{:error, :invalid_score}, []} =
+                 capture_events(fn ->
+                   Score.create("trace", name: "feedback", data_type: type, value: "valid")
+                 end)
+      end
+    end
+
+    test "masks text and corrections without changing category labels" do
+      Application.put_env(:langfuse, :masking, enabled: true)
+      email = "user@example.com"
+
+      {_, [text, correction, category]} =
+        capture_events(fn ->
+          Score.score_session("s", name: "feedback", data_type: :text, value: email)
+          Score.create("trace", name: "fix", data_type: :correction, string_value: email)
+          Score.create("trace", name: "label", string_value: email)
+        end)
+
+      assert text.body.value == "[MASKED_EMAIL]"
+      assert correction.body.value == "[MASKED_EMAIL]"
+      assert category.body.value == email
+    end
+  end
+
+  test "corrections with a score configuration never enter the batch" do
+    opts = [name: "fix", data_type: :correction, value: "corrected", config_id: "config"]
+
+    assert {{:error, :invalid_score}, []} = capture_events(fn -> Score.create("trace", opts) end)
+  end
+
+  test "invalid values and timestamps never enter the batch" do
+    {_, events} =
+      capture_events(fn ->
+        for {type, value} <- [
+              boolean: "yes",
+              numeric: nil,
+              categorical: 3,
+              text: "",
+              text: String.duplicate("x", 501),
+              unknown: 0
+            ] do
+          assert {:error, :invalid_score} =
+                   Score.create("trace", name: "test", data_type: type, value: value)
+        end
+
+        assert {:error, :invalid_timestamp} =
+                 Score.score_session("s", name: "test", value: 1, timestamp: "bad")
+      end)
+
+    assert events == []
+  end
+
+  test "score bodies preserve creation time for updates and omit non-object metadata" do
+    timestamp = ~U[2026-01-01 01:02:03Z]
+
+    {_, [a, b]} =
+      capture_events(fn ->
+        assert :ok =
+                 Score.create("trace",
+                   name: "feedback",
+                   data_type: :text,
+                   value: "ok",
+                   timestamp: timestamp,
+                   metadata: "invalid"
+                 )
+
+        assert :ok =
+                 Score.create("trace", name: "fix", data_type: :correction, value: "corrected")
+      end)
+
+    assert a.body.timestamp == DateTime.to_iso8601(timestamp)
+    assert a.body.dataType == "TEXT"
+    refute Map.has_key?(a.body, :metadata)
+    assert b.body.timestamp == b.timestamp
+    assert b.body.dataType == "CORRECTION"
+  end
+
   describe "create/2" do
     test "creates a numeric score on a trace" do
-      trace = Trace.new(name: "test-trace", id: "trace-123")
+      trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
       result = Score.create(trace, name: "quality", value: 0.85)
 
       assert result == :ok
     end
 
     test "creates a numeric score on a span" do
-      trace = Trace.new(name: "test-trace", id: "trace-123")
-      span = Span.new(trace, name: "test-span", id: "span-123")
+      trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
+      span = Span.new(trace, name: "test-span", id: "0123456789abcdef")
       result = Score.create(span, name: "relevance", value: 0.9)
 
       assert result == :ok
     end
 
     test "creates a numeric score on a generation" do
-      trace = Trace.new(name: "test-trace", id: "trace-123")
-      gen = Generation.new(trace, name: "llm-call", id: "gen-123")
+      trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
+      gen = Generation.new(trace, name: "llm-call", id: "0123456789abcdef")
       result = Score.create(gen, name: "accuracy", value: 0.75)
 
       assert result == :ok
@@ -81,7 +181,7 @@ defmodule Langfuse.ScoreTest do
     end
 
     test "creates a score using trace_id string" do
-      result = Score.create("trace-123", name: "quality", value: 0.8)
+      result = Score.create("0123456789abcdef0123456789abcdef", name: "quality", value: 0.8)
 
       assert result == :ok
     end
@@ -150,7 +250,7 @@ defmodule Langfuse.ScoreTest do
     test "creates score with metadata" do
       {_result, events} =
         capture_events(fn ->
-          trace = Trace.new(name: "test-trace", id: "trace-meta")
+          trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
 
           Score.create(trace,
             name: "quality",
@@ -195,7 +295,7 @@ defmodule Langfuse.ScoreTest do
     test "score includes all expected fields" do
       {_result, events} =
         capture_events(fn ->
-          trace = Trace.new(name: "test-trace", id: "trace-full")
+          trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
 
           Score.create(trace,
             name: "accuracy",
@@ -218,7 +318,7 @@ defmodule Langfuse.ScoreTest do
       assert body.comment == "Very accurate"
       assert body.configId == "config-123"
       assert body.metadata == %{version: 1}
-      assert body.traceId == "trace-full"
+      assert body.traceId == "0123456789abcdef0123456789abcdef"
     end
   end
 end

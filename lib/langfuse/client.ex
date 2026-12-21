@@ -19,28 +19,25 @@ defmodule Langfuse.Client do
         expected_output: %{answer: "A functional programming language"}
       )
 
-  ## Dataset Runs
+  ## Experiments
 
-  Track evaluation runs against datasets:
+  Read dataset runs as experiments. Writes require OpenTelemetry experiment attributes.
 
-      {:ok, run} = Langfuse.Client.create_dataset_run(
-        name: "eval-2025-01",
-        dataset_name: "qa-eval"
-      )
-
-      {:ok, _} = Langfuse.Client.create_dataset_run_item(
-        run_name: "eval-2025-01",
-        dataset_item_id: item["id"],
-        trace_id: trace.id
-      )
+      {:ok, runs} = Langfuse.Client.list_dataset_runs("qa-eval", from_start_time: "2026-01-01T00:00:00Z")
 
   ## Querying Data
 
-  List and retrieve traces, sessions, and scores:
+  Observation, score, prompt and experiment lists use `:cursor`, not `:page`.
+  Pass the response's `meta.cursor` into the next call until it is absent,
+  even if a page is empty. Trace and session helpers aggregate up to `:max_pages`
+  (10 for lists, 100 for ID lookups). If more pages remain, they return
+  `{:error, :max_pages_exceeded}` instead of partial results. Narrow the time
+  range or raise this positive integer to read more pages. ID lookups reject
+  structured filters on the lookup column with `{:error, :conflicting_filter}`.
 
-      {:ok, traces} = Langfuse.Client.list_traces(limit: 10, user_id: "user-123")
+      {:ok, traces} = Langfuse.Client.list_traces(from_start_time: "2026-01-01T00:00:00Z", user_id: "user-123")
       {:ok, trace} = Langfuse.Client.get_trace("trace-id")
-      {:ok, sessions} = Langfuse.Client.list_sessions(limit: 50)
+      {:ok, sessions} = Langfuse.Client.list_sessions(from_start_time: "2026-01-01T00:00:00Z")
 
   ## Score Configurations
 
@@ -55,41 +52,28 @@ defmodule Langfuse.Client do
 
   """
 
-  alias Langfuse.{Config, HTTP}
+  alias Langfuse.Client.Aggregation
+  alias Langfuse.Client.Pagination
+  alias Langfuse.HTTP
 
   @typedoc "API response result."
   @type response :: {:ok, map()} | {:ok, list(map())} | {:error, term()}
 
   @doc """
-  Lists prompts with pagination and filtering.
-
-  ## Options
-
-    * `:limit` - Maximum number of results (default: 50)
-    * `:page` - Page number for pagination (1-indexed)
-    * `:name` - Filter by prompt name
-    * `:label` - Filter by label
-    * `:tag` - Filter by tag
-
-  ## Examples
-
-      Langfuse.Client.list_prompts()
-      #=> {:ok, %{"data" => [...], "meta" => %{"page" => 1, "totalPages" => 5}}}
-
-      Langfuse.Client.list_prompts(limit: 10, name: "chat-template")
-
-      Langfuse.Client.list_prompts(label: "production")
-
+  Lists prompts via v3, with `:cursor`, `:limit`, `:name`, `:label`, `:tag`,
+  `:version`, `:from_updated_at`, `:to_updated_at` and `:filter` options.
   """
   @spec list_prompts(keyword()) :: response()
   def list_prompts(opts \\ []) do
-    params =
-      build_pagination_params(opts)
-      |> maybe_add_param(:name, opts[:name])
-      |> maybe_add_param(:label, opts[:label])
-      |> maybe_add_param(:tag, opts[:tag])
-
-    get("/api/public/v2/prompts", params)
+    filtered_cursor_get("/api/public/v3/prompts", opts,
+      name: :name,
+      label: :label,
+      tag: :tag,
+      version: :version,
+      from_updated_at: :fromUpdatedAt,
+      to_updated_at: :toUpdatedAt,
+      filter: :filter
+    )
   end
 
   @doc """
@@ -99,7 +83,7 @@ defmodule Langfuse.Client do
 
     * `:name` - Prompt name (required)
     * `:prompt` - Prompt content (required). String for text, list of messages for chat.
-    * `:type` - Prompt type: "text" or "chat" (default: "text")
+    * `:type` - Prompt type: "text" or "chat" (inferred from `:prompt`)
     * `:labels` - List of labels (e.g., ["production", "latest"])
     * `:tags` - List of tags
     * `:config` - Configuration map (model parameters, etc.)
@@ -124,12 +108,14 @@ defmodule Langfuse.Client do
   """
   @spec create_prompt(keyword()) :: response()
   def create_prompt(opts) do
+    prompt = Keyword.fetch!(opts, :prompt)
+
     body =
       %{
         name: Keyword.fetch!(opts, :name),
-        prompt: Keyword.fetch!(opts, :prompt)
+        prompt: prompt,
+        type: opts[:type] || if(is_list(prompt), do: "chat", else: "text")
       }
-      |> maybe_put(:type, opts[:type] || "text")
       |> maybe_put(:labels, opts[:labels])
       |> maybe_put(:tags, opts[:tags])
       |> maybe_put(:config, opts[:config])
@@ -142,7 +128,8 @@ defmodule Langfuse.Client do
 
   ## Options
 
-    * `:labels` - New list of labels for this version
+    * `:labels` - Labels to add (required unless removing labels)
+    * `:remove_labels` - Labels to remove
 
   ## Examples
 
@@ -151,7 +138,8 @@ defmodule Langfuse.Client do
   """
   @spec update_prompt_labels(String.t(), pos_integer(), keyword()) :: response()
   def update_prompt_labels(name, version, opts) do
-    body = %{labels: Keyword.fetch!(opts, :labels)}
+    labels = if opts[:remove_labels], do: opts[:labels], else: Keyword.fetch!(opts, :labels)
+    body = %{} |> maybe_put(:newLabels, labels) |> maybe_put(:removeLabels, opts[:remove_labels])
 
     patch(
       "/api/public/v2/prompts/#{URI.encode(name, &URI.char_unreserved?/1)}/versions/#{version}",
@@ -269,7 +257,8 @@ defmodule Langfuse.Client do
   ## Options
 
     * `:dataset_name` - Dataset name (required)
-    * `:input` - Input data (required)
+    * `:id` - Project-unique item ID for upserts
+    * `:input` - Input data (optional)
     * `:expected_output` - Expected output data
     * `:metadata` - Additional metadata
     * `:source_trace_id` - Source trace ID
@@ -289,17 +278,16 @@ defmodule Langfuse.Client do
   @spec create_dataset_item(keyword()) :: response()
   def create_dataset_item(opts) do
     body =
-      %{
-        datasetName: Keyword.fetch!(opts, :dataset_name),
-        input: Keyword.fetch!(opts, :input)
-      }
+      %{datasetName: Keyword.fetch!(opts, :dataset_name)}
+      |> maybe_put(:input, opts[:input])
+      |> maybe_put(:id, opts[:id])
       |> maybe_put(:expectedOutput, opts[:expected_output])
       |> maybe_put(:metadata, opts[:metadata])
       |> maybe_put(:sourceTraceId, opts[:source_trace_id])
       |> maybe_put(:sourceObservationId, opts[:source_observation_id])
       |> maybe_put(:status, opts[:status])
 
-    post("/api/public/v2/dataset-items", body)
+    post("/api/public/dataset-items", body)
   end
 
   @doc """
@@ -313,173 +301,120 @@ defmodule Langfuse.Client do
   """
   @spec get_dataset_item(String.t()) :: response()
   def get_dataset_item(id) do
-    get("/api/public/v2/dataset-items/#{URI.encode(id)}")
+    get("/api/public/dataset-items/#{URI.encode(id, &URI.char_unreserved?/1)}")
   end
 
   @doc """
-  Updates a dataset item.
-
-  ## Options
-
-    * `:input` - Updated input data
-    * `:expected_output` - Updated expected output
-    * `:metadata` - Updated metadata
-    * `:status` - Updated status ("ACTIVE" or "ARCHIVED")
-
-  ## Examples
-
-      Langfuse.Client.update_dataset_item("item-abc-123",
-        expected_output: %{answer: "Updated answer"},
-        status: "ARCHIVED"
-      )
-      #=> {:ok, %{"id" => "item-abc-123", ...}}
-
+  Reads the current item and upserts it by ID. Changes `:input`, `:expected_output`,
+  `:metadata` or `:status`. This read-modify-write is not atomic.
   """
   @spec update_dataset_item(String.t(), keyword()) :: response()
   def update_dataset_item(id, opts) do
-    body =
-      %{}
-      |> maybe_put(:input, opts[:input])
-      |> maybe_put(:expectedOutput, opts[:expected_output])
-      |> maybe_put(:metadata, opts[:metadata])
-      |> maybe_put(:status, opts[:status])
+    with {:ok, item} <- get_dataset_item(id) do
+      body =
+        Map.take(
+          item,
+          ~w(datasetName input expectedOutput metadata status sourceTraceId sourceObservationId)
+        )
 
-    patch("/api/public/v2/dataset-items/#{URI.encode(id)}", body)
+      changes =
+        for {key, field} <- [
+              input: "input",
+              expected_output: "expectedOutput",
+              metadata: "metadata",
+              status: "status"
+            ],
+            Keyword.has_key?(opts, key),
+            into: %{},
+            do: {field, opts[key]}
+
+      post("/api/public/dataset-items", body |> Map.merge(changes) |> Map.put("id", id))
+    end
   end
 
+  @doc "Export observations with OpenTelemetry experiment attributes instead. Returns an error without making an HTTP request."
+  @deprecated "Export observations with OpenTelemetry experiment attributes instead."
+  @spec create_dataset_run(keyword()) :: {:error, :unsupported_operation}
+  def create_dataset_run(_opts), do: {:error, :unsupported_operation}
+
+  @doc "Export observations with OpenTelemetry experiment attributes instead. Returns an error without making an HTTP request."
+  @deprecated "Export observations with OpenTelemetry experiment attributes instead."
+  @spec create_dataset_run_item(keyword()) :: {:error, :unsupported_operation}
+  def create_dataset_run_item(_opts), do: {:error, :unsupported_operation}
+
   @doc """
-  Creates a dataset run.
-
-  A dataset run represents a single evaluation pass over a dataset,
-  linking trace executions to dataset items for comparison.
-
-  ## Options
-
-    * `:name` - Run name (required)
-    * `:dataset_name` - Dataset name (required)
-    * `:description` - Run description
-    * `:metadata` - Additional metadata
-
-  ## Examples
-
-      Langfuse.Client.create_dataset_run(
-        name: "eval-2025-01-15",
-        dataset_name: "qa-evaluation"
-      )
-      #=> {:ok, %{"name" => "eval-2025-01-15", ...}}
-
-      Langfuse.Client.create_dataset_run(
-        name: "gpt4-vs-claude",
-        dataset_name: "qa-evaluation",
-        description: "Comparing GPT-4 and Claude responses",
-        metadata: %{model: "gpt-4"}
-      )
-
+  Finds an experiment by dataset and run name and attaches all matching experiment
+  items as `datasetRunItems`. Bound the lookup with `:from_start_time` (defaults
+  to the Unix epoch) and `:to_start_time`. Use `:item_fields` to select item fields.
+  `:max_pages` (default 100) applies separately to run and item searches.
   """
-  @spec create_dataset_run(keyword()) :: response()
-  def create_dataset_run(opts) do
-    body =
-      %{
-        name: Keyword.fetch!(opts, :name),
-        datasetName: Keyword.fetch!(opts, :dataset_name)
-      }
-      |> maybe_put(:description, opts[:description])
-      |> maybe_put(:metadata, opts[:metadata])
+  @spec get_dataset_run(String.t(), String.t(), keyword()) :: response()
+  def get_dataset_run(dataset_name, run_name, opts \\ []) do
+    window =
+      opts
+      |> Keyword.take([:from_start_time, :to_start_time, :max_pages])
+      |> Keyword.put_new(:from_start_time, "1970-01-01T00:00:00Z")
 
-    post("/api/public/v2/dataset-runs", body)
+    name = unless String.contains?(run_name, ","), do: run_name
+
+    with :ok <- Pagination.validate_pages(Keyword.get(window, :max_pages, 100)),
+         {:ok, %{"id" => dataset_id}} <- get_dataset(dataset_name),
+         {:ok, %{"id" => id} = run} <-
+           Pagination.first(
+             [dataset_id: dataset_id, name: name, fields: "core,metadata,scores"] ++ window,
+             &list_experiments/1,
+             &(&1["name"] == run_name)
+           ),
+         {:ok, items} <-
+           Pagination.all(
+             [experiment_id: id, fields: opts[:item_fields]] ++ window,
+             &list_experiment_items/1
+           ) do
+      {:ok, Map.put(run, "datasetRunItems", items)}
+    end
   end
 
   @doc """
-  Creates a dataset run item linking a trace to a dataset item.
-
-  This connects an execution trace to a specific dataset item, enabling
-  comparison between the actual output and expected output.
-
-  ## Options
-
-    * `:run_name` - Run name (required)
-    * `:run_description` - Run description
-    * `:dataset_item_id` - Dataset item ID (required)
-    * `:trace_id` - Trace ID (required)
-    * `:observation_id` - Observation ID (to link specific span/generation)
-    * `:metadata` - Additional metadata
-
-  ## Examples
-
-      Langfuse.Client.create_dataset_run_item(
-        run_name: "eval-2025-01-15",
-        dataset_item_id: "item-abc-123",
-        trace_id: "trace-xyz-789"
-      )
-      #=> {:ok, %{"id" => "...", "runName" => "eval-2025-01-15", ...}}
-
-  """
-  @spec create_dataset_run_item(keyword()) :: response()
-  def create_dataset_run_item(opts) do
-    body =
-      %{
-        runName: Keyword.fetch!(opts, :run_name),
-        datasetItemId: Keyword.fetch!(opts, :dataset_item_id),
-        traceId: Keyword.fetch!(opts, :trace_id)
-      }
-      |> maybe_put(:runDescription, opts[:run_description])
-      |> maybe_put(:observationId, opts[:observation_id])
-      |> maybe_put(:metadata, opts[:metadata])
-
-    post("/api/public/v2/dataset-run-items", body)
-  end
-
-  @doc """
-  Gets a dataset run by name.
-
-  ## Examples
-
-      Langfuse.Client.get_dataset_run("qa-evaluation", "eval-2025-01-15")
-      #=> {:ok, %{"name" => "eval-2025-01-15", "datasetName" => "qa-evaluation", ...}}
-
-  """
-  @spec get_dataset_run(String.t(), String.t()) :: response()
-  def get_dataset_run(dataset_name, run_name) do
-    get("/api/public/datasets/#{URI.encode(dataset_name)}/runs/#{URI.encode(run_name)}")
-  end
-
-  @doc """
-  Lists runs for a dataset.
-
-  ## Options
-
-    * `:limit` - Maximum number of results (default: 50)
-    * `:page` - Page number for pagination (1-indexed)
-
-  ## Examples
-
-      Langfuse.Client.list_dataset_runs("qa-evaluation")
-      #=> {:ok, %{"data" => [...], "meta" => %{...}}}
-
-      Langfuse.Client.list_dataset_runs("qa-evaluation", limit: 5)
-
+  Resolves a dataset name and lists its experiments. Accepts `list_experiments/1`
+  options; for compatibility, `:from_start_time` defaults to the Unix epoch.
   """
   @spec list_dataset_runs(String.t(), keyword()) :: response()
   def list_dataset_runs(dataset_name, opts \\ []) do
-    params = build_pagination_params(opts)
-    get("/api/public/datasets/#{URI.encode(dataset_name)}/runs", params)
+    with {:ok, %{"id" => id}} <- get_dataset(dataset_name) do
+      opts
+      |> Keyword.put(:dataset_id, id)
+      |> Keyword.put_new(:from_start_time, "1970-01-01T00:00:00Z")
+      |> list_experiments()
+    end
   end
 
   @doc """
-  Deletes a dataset run.
-
-  This operation is irreversible. All run items will also be deleted.
-
-  ## Examples
-
-      Langfuse.Client.delete_dataset_run("qa-evaluation", "eval-2025-01-15")
-      #=> :ok
-
+  Lists a cursor page of experiments. Requires `:from_start_time` (ISO 8601).
+  Optional: `:to_start_time`, `:dataset_id`, `:id`, `:name`, `:fields`, `:score_limit`,
+  `:filter`, `:cursor`, `:limit`.
   """
-  @spec delete_dataset_run(String.t(), String.t()) :: :ok | {:error, term()}
-  def delete_dataset_run(dataset_name, run_name) do
-    delete("/api/public/datasets/#{URI.encode(dataset_name)}/runs/#{URI.encode(run_name)}")
+  @spec list_experiments(keyword()) :: response()
+  def list_experiments(opts \\ []) do
+    if opts[:from_start_time] do
+      filtered_cursor_get("/api/public/experiments", opts,
+        fields: :fields,
+        score_limit: :scoreLimit,
+        from_start_time: :fromStartTime,
+        to_start_time: :toStartTime,
+        id: :id,
+        name: :name,
+        dataset_id: :datasetId,
+        filter: :filter
+      )
+    else
+      {:error, :missing_from_start_time}
+    end
   end
+
+  @doc "Langfuse v4 has no direct experiment deletion endpoint. Returns an error without making an HTTP request."
+  @deprecated "Langfuse v4 has no direct experiment deletion endpoint."
+  @spec delete_dataset_run(String.t(), String.t()) :: {:error, :unsupported_operation}
+  def delete_dataset_run(_dataset_name, _run_name), do: {:error, :unsupported_operation}
 
   @doc """
   Lists dataset items.
@@ -489,6 +424,8 @@ defmodule Langfuse.Client do
     * `:limit` - Maximum number of results (default: 50)
     * `:page` - Page number for pagination (1-indexed)
     * `:dataset_name` - Filter by dataset name
+    * `:source_trace_id`, `:source_observation_id` - Filter by source
+    * `:version` - Dataset version timestamp
 
   ## Examples
 
@@ -503,36 +440,49 @@ defmodule Langfuse.Client do
     params =
       build_pagination_params(opts)
       |> maybe_add_param(:datasetName, opts[:dataset_name])
+      |> maybe_add_param(:sourceTraceId, opts[:source_trace_id])
+      |> maybe_add_param(:sourceObservationId, opts[:source_observation_id])
+      |> maybe_add_param(:version, opts[:version])
 
     get("/api/public/dataset-items", params)
   end
 
   @doc """
-  Lists dataset run items.
-
-  ## Options
-
-    * `:limit` - Maximum number of results (default: 50)
-    * `:page` - Page number for pagination (1-indexed)
-    * `:run_name` - Filter by run name
-    * `:dataset_item_id` - Filter by dataset item ID
-
-  ## Examples
-
-      Langfuse.Client.list_dataset_run_items()
-      #=> {:ok, %{"data" => [...], "meta" => %{...}}}
-
-      Langfuse.Client.list_dataset_run_items(run_name: "eval-2025-01-15")
-
+  Lists experiment items with `:run_name` and `:dataset_item_id` aliases for
+  `:experiment_name` and `:experiment_item_id`. Accepts `list_experiment_items/1`
+  options; `:from_start_time` defaults to the Unix epoch.
   """
   @spec list_dataset_run_items(keyword()) :: response()
   def list_dataset_run_items(opts \\ []) do
-    params =
-      build_pagination_params(opts)
-      |> maybe_add_param(:runName, opts[:run_name])
-      |> maybe_add_param(:datasetItemId, opts[:dataset_item_id])
+    opts
+    |> Keyword.put_new(:experiment_name, opts[:run_name])
+    |> Keyword.put_new(:experiment_item_id, opts[:dataset_item_id])
+    |> Keyword.put_new(:from_start_time, "1970-01-01T00:00:00Z")
+    |> list_experiment_items()
+  end
 
-    get("/api/public/dataset-run-items", params)
+  @doc """
+  Lists a cursor page of experiment items. Requires `:from_start_time` (ISO 8601).
+  Filter by `:experiment_id`, `:experiment_name`, `:experiment_item_id`, `:dataset_id`,
+  `:to_start_time` or `:filter`. Supports `:fields`, `:score_limit`, `:limit`, `:cursor`.
+  """
+  @spec list_experiment_items(keyword()) :: response()
+  def list_experiment_items(opts \\ []) do
+    if opts[:from_start_time] do
+      filtered_cursor_get("/api/public/experiment-items", opts,
+        fields: :fields,
+        score_limit: :scoreLimit,
+        from_start_time: :fromStartTime,
+        to_start_time: :toStartTime,
+        experiment_id: :experimentId,
+        experiment_name: :experimentName,
+        experiment_item_id: :experimentItemId,
+        dataset_id: :datasetId,
+        filter: :filter
+      )
+    else
+      {:error, :missing_from_start_time}
+    end
   end
 
   @doc """
@@ -552,7 +502,7 @@ defmodule Langfuse.Client do
   @spec list_score_configs(keyword()) :: response()
   def list_score_configs(opts \\ []) do
     params = build_pagination_params(opts)
-    get("/api/public/v2/score-configs", params)
+    get("/api/public/score-configs", params)
   end
 
   @doc """
@@ -566,7 +516,7 @@ defmodule Langfuse.Client do
   """
   @spec get_score_config(String.t()) :: response()
   def get_score_config(id) do
-    get("/api/public/v2/score-configs/#{URI.encode(id)}")
+    get("/api/public/score-configs/#{URI.encode(id, &URI.char_unreserved?/1)}")
   end
 
   @doc """
@@ -617,202 +567,215 @@ defmodule Langfuse.Client do
       |> maybe_put(:categories, opts[:categories])
       |> maybe_put(:description, opts[:description])
 
-    post("/api/public/v2/score-configs", body)
+    post("/api/public/score-configs", body)
+  end
+
+  @all_fields "core,basic,time,io,metadata,model,usage,prompt,metrics,trace_context"
+
+  @doc "Fetches an observation by ID (`:max_pages` defaults to 100). Pass `:trace_id` to scope it to a trace."
+  @spec get_observation(String.t(), keyword()) :: response()
+  def get_observation(id, opts \\ []) do
+    trace_id = opts[:trace_id]
+    fixed = if trace_id, do: ["id", "traceId"], else: ["id"]
+
+    with {:ok, opts} <- filters(opts, [string_filter("id", id)], fixed) do
+      opts
+      |> Keyword.put_new(:fields, @all_fields)
+      |> Pagination.first(
+        &observation_page/1,
+        &(&1["id"] == id and (is_nil(trace_id) or &1["traceId"] == trace_id))
+      )
+    end
   end
 
   @doc """
-  Gets an observation by ID.
-
-  Observations include spans, generations, and events within a trace.
-
-  ## Examples
-
-      Langfuse.Client.get_observation("obs-abc-123")
-      #=> {:ok, %{"id" => "obs-abc-123", "type" => "GENERATION", "name" => "llm-call", ...}}
-
-  """
-  @spec get_observation(String.t()) :: response()
-  def get_observation(id) do
-    get("/api/public/observations/#{URI.encode(id)}")
-  end
-
-  @doc """
-  Lists observations.
-
-  ## Options
-
-    * `:limit` - Maximum number of results (default: 50)
-    * `:page` - Page number for pagination (1-indexed)
-    * `:trace_id` - Filter by trace ID
-    * `:name` - Filter by observation name
-    * `:type` - Filter by type ("SPAN", "GENERATION", "EVENT")
-    * `:user_id` - Filter by user ID
-    * `:parent_observation_id` - Filter by parent observation
-
-  ## Examples
-
-      Langfuse.Client.list_observations(trace_id: "trace-abc-123")
-      #=> {:ok, %{"data" => [...], "meta" => %{...}}}
-
-      Langfuse.Client.list_observations(type: "GENERATION", limit: 10)
-
+  Lists one cursor page of observations. Use `:fields` (CSV or list), `:limit`,
+  `:cursor`, `:from_start_time`, `:to_start_time` and `:filter` (JSON or list).
+  Other filters include `:name`, `:type`, `:trace_id`, `:parent_observation_id`,
+  `:user_id`, `:session_id`, `:level`, `:environment`, `:is_root_observation`
+  and `:version`. Set `:parse_io_as_json` to decode JSON locally, leaving plain
+  text unchanged. Pass `:expand_metadata` as a list or CSV string of keys to
+  return without truncation. Flags return `{:error, :invalid_expand_metadata}`.
   """
   @spec list_observations(keyword()) :: response()
   def list_observations(opts \\ []) do
-    params =
-      build_pagination_params(opts)
-      |> maybe_add_param(:traceId, opts[:trace_id])
-      |> maybe_add_param(:name, opts[:name])
-      |> maybe_add_param(:type, opts[:type])
-      |> maybe_add_param(:userId, opts[:user_id])
-      |> maybe_add_param(:parentObservationId, opts[:parent_observation_id])
+    with {:ok, opts} <- filters(opts, [], nil), do: observation_page(opts)
+  end
 
-    get("/api/public/observations", params)
+  defp observation_page(opts) do
+    case opts[:expand_metadata] do
+      keys when is_nil(keys) or is_list(keys) or is_binary(keys) -> fetch_observations(opts)
+      _ -> {:error, :invalid_expand_metadata}
+    end
+  end
+
+  defp fetch_observations(opts) do
+    environments = for env <- List.wrap(opts[:environment]), do: {:environment, env}
+
+    cursor_get(
+      "/api/public/v2/observations",
+      opts,
+      [
+        fields: :fields,
+        expand_metadata: :expandMetadata,
+        name: :name,
+        user_id: :userId,
+        session_id: :sessionId,
+        type: :type,
+        trace_id: :traceId,
+        level: :level,
+        parent_observation_id: :parentObservationId,
+        is_root_observation: :isRootObservation,
+        from_start_time: :fromStartTime,
+        to_start_time: :toStartTime,
+        version: :version,
+        filter: :filter
+      ],
+      environments
+    )
+    |> maybe_decode_io(opts[:parse_io_as_json])
+  end
+
+  defp maybe_decode_io({:ok, %{"data" => rows} = page}, true) when is_list(rows) do
+    decoded = for row <- rows, do: Map.new(row, &decode_field/1)
+    {:ok, %{page | "data" => decoded}}
+  end
+
+  defp maybe_decode_io(result, _), do: result
+
+  defp decode_field({key, value} = field) when key in ["input", "output"] and is_binary(value) do
+    case Jason.decode(value) do
+      {:ok, parsed} -> {key, parsed}
+      {:error, _} -> field
+    end
+  end
+
+  defp decode_field(field), do: field
+
+  @doc "Reconstructs a trace with all observation fields (`:max_pages` defaults to 100), or returns `{:error, :not_found}`."
+  @spec get_trace(String.t(), keyword()) :: response()
+  def get_trace(id, opts \\ []) do
+    with {:ok, rows} <- observations(Keyword.put(opts, :trace_id, id), "traceId") do
+      Aggregation.one(rows, "traceId", id, &Aggregation.trace/2)
+    end
   end
 
   @doc """
-  Gets a trace by ID.
-
-  ## Examples
-
-      Langfuse.Client.get_trace("trace-abc-123")
-      #=> {:ok, %{"id" => "trace-abc-123", "name" => "chat-request", "observations" => [...]}}
-
-  """
-  @spec get_trace(String.t()) :: response()
-  def get_trace(id) do
-    get("/api/public/traces/#{URI.encode(id)}")
-  end
-
-  @doc """
-  Lists traces.
-
-  ## Options
-
-    * `:limit` - Maximum number of results (default: 50)
-    * `:page` - Page number for pagination (1-indexed)
-    * `:user_id` - Filter by user ID
-    * `:session_id` - Filter by session ID
-    * `:name` - Filter by name
-    * `:tags` - Filter by tags (list of strings)
-    * `:from_timestamp` - Filter from timestamp (ISO 8601)
-    * `:to_timestamp` - Filter to timestamp (ISO 8601)
-
-  ## Examples
-
-      Langfuse.Client.list_traces()
-      #=> {:ok, %{"data" => [...], "meta" => %{...}}}
-
-      Langfuse.Client.list_traces(user_id: "user-123", limit: 10)
-
-      Langfuse.Client.list_traces(
-        session_id: "session-456",
-        from_timestamp: "2025-01-01T00:00:00Z"
-      )
-
+  Groups matching observations by trace ID and sums `totalCost`. Pass
+  `fields: [:io]` to include input and output from the root. Accepts observation options plus `:tags`, trace `:name`
+  and `:from_timestamp` / `:to_timestamp` aliases. Reads from `:cursor` up to `:max_pages`
+  (default 10); `:limit` is the observation page size. Costs only cover matching observations.
   """
   @spec list_traces(keyword()) :: response()
   def list_traces(opts \\ []) do
-    params =
-      build_pagination_params(opts)
-      |> maybe_add_param(:userId, opts[:user_id])
-      |> maybe_add_param(:sessionId, opts[:session_id])
-      |> maybe_add_param(:name, opts[:name])
-      |> maybe_add_param(:tags, opts[:tags])
-      |> maybe_add_param(:fromTimestamp, opts[:from_timestamp])
-      |> maybe_add_param(:toTimestamp, opts[:to_timestamp])
+    with {:ok, rows} <- observations(opts), do: {:ok, %{"data" => Aggregation.traces(rows)}}
+  end
 
-    get("/api/public/traces", params)
+  defp observations(opts, fixed \\ nil) do
+    defaults = if fixed, do: @all_fields, else: "core,basic,usage,trace_context"
+
+    fields = [defaults | List.wrap(opts[:fields])]
+
+    extra = [
+      if(opts[:tags] not in [nil, []],
+        do: %{
+          column: "tags",
+          type: "arrayOptions",
+          operator: "all of",
+          value: List.wrap(opts[:tags])
+        }
+      ),
+      opts[:name] && string_filter("traceName", opts[:name])
+    ]
+
+    max_pages = Keyword.get(opts, :max_pages, if(fixed, do: 100, else: 10))
+
+    with {:ok, opts} <- filters(opts, Enum.reject(extra, &is_nil/1), fixed) do
+      opts
+      |> Keyword.put(:fields, fields)
+      |> Keyword.put_new(:from_start_time, opts[:from_timestamp])
+      |> Keyword.put_new(:to_start_time, opts[:to_timestamp])
+      |> Keyword.delete(:name)
+      |> Pagination.all(&observation_page/1, max_pages)
+    end
+  end
+
+  @doc "Reconstructs one session with all observation fields (`:max_pages` defaults to 100), or returns `{:error, :not_found}`."
+  @spec get_session(String.t(), keyword()) :: response()
+  def get_session(id, opts \\ []) do
+    with {:ok, rows} <- observations(Keyword.put(opts, :session_id, id), "sessionId") do
+      Aggregation.one(rows, "sessionId", id, &Aggregation.session/2)
+    end
   end
 
   @doc """
-  Gets a session by ID.
-
-  ## Examples
-
-      Langfuse.Client.get_session("session-abc-123")
-      #=> {:ok, %{"id" => "session-abc-123", "traces" => [...]}}
-
-  """
-  @spec get_session(String.t()) :: response()
-  def get_session(id) do
-    get("/api/public/sessions/#{URI.encode(id)}")
-  end
-
-  @doc """
-  Lists sessions.
-
-  ## Options
-
-    * `:limit` - Maximum number of results (default: 50)
-    * `:page` - Page number for pagination (1-indexed)
-    * `:from_timestamp` - Filter from timestamp (ISO 8601)
-    * `:to_timestamp` - Filter to timestamp (ISO 8601)
-
-  ## Examples
-
-      Langfuse.Client.list_sessions()
-      #=> {:ok, %{"data" => [...], "meta" => %{...}}}
-
-      Langfuse.Client.list_sessions(limit: 20)
-
+  Groups observations by session, then by trace. Accepts the same options and
+  page budget as `list_traces/1`. Rows without a session are excluded.
   """
   @spec list_sessions(keyword()) :: response()
   def list_sessions(opts \\ []) do
-    params =
-      build_pagination_params(opts)
-      |> maybe_add_param(:fromTimestamp, opts[:from_timestamp])
-      |> maybe_add_param(:toTimestamp, opts[:to_timestamp])
+    with {:ok, rows} <- observations(opts), do: {:ok, %{"data" => Aggregation.sessions(rows)}}
+  end
 
-    get("/api/public/sessions", params)
+  @doc "Fetches a score with details, subject and annotation (`:max_pages` defaults to 100), or returns `{:error, :not_found}`."
+  @spec get_score(String.t(), keyword()) :: response()
+  def get_score(id, opts \\ []) do
+    Pagination.first(
+      [id: id, fields: "details,subject,annotation"] ++ Keyword.take(opts, [:max_pages]),
+      &list_scores/1,
+      &(&1["id"] == id)
+    )
   end
 
   @doc """
-  Gets a score by ID.
-
-  ## Examples
-
-      Langfuse.Client.get_score("score-abc-123")
-      #=> {:ok, %{"id" => "score-abc-123", "name" => "accuracy", "value" => 0.95}}
-
-  """
-  @spec get_score(String.t()) :: response()
-  def get_score(id) do
-    get("/api/public/scores/#{URI.encode(id)}")
-  end
-
-  @doc """
-  Lists scores.
-
-  ## Options
-
-    * `:limit` - Maximum number of results (default: 50)
-    * `:page` - Page number for pagination (1-indexed)
-    * `:trace_id` - Filter by trace ID
-    * `:user_id` - Filter by user ID
-    * `:name` - Filter by score name
-    * `:data_type` - Filter by data type ("NUMERIC", "CATEGORICAL", "BOOLEAN")
-
-  ## Examples
-
-      Langfuse.Client.list_scores()
-      #=> {:ok, %{"data" => [...], "meta" => %{...}}}
-
-      Langfuse.Client.list_scores(trace_id: "trace-abc-123")
-
-      Langfuse.Client.list_scores(name: "accuracy", data_type: "NUMERIC")
-
+  Lists a v3 score page with `:cursor`, `:limit` and `:fields`. Supply one of
+  `:trace_id`, `:session_id`, `:experiment_id`; `:observation_id` requires `:trace_id`.
+  Filters include `:name`, `:data_type`, `:source`, `:from_timestamp`, `:to_timestamp`
+  and `:author_user_id` (the annotator). Trace `:user_id` and `:trace_tags` are unsupported.
   """
   @spec list_scores(keyword()) :: response()
   def list_scores(opts \\ []) do
-    params =
-      build_pagination_params(opts)
-      |> maybe_add_param(:traceId, opts[:trace_id])
-      |> maybe_add_param(:userId, opts[:user_id])
-      |> maybe_add_param(:name, opts[:name])
-      |> maybe_add_param(:dataType, opts[:data_type])
+    opts =
+      Keyword.reject(opts, fn {key, value} ->
+        key in [:trace_id, :session_id, :experiment_id, :observation_id] and
+          value in [nil, "", []]
+      end)
 
-    get("/api/public/scores", params)
+    cond do
+      opts[:trace_tags] ->
+        {:error, :unsupported_trace_tags}
+
+      opts[:user_id] ->
+        {:error, :unsupported_user_id}
+
+      opts[:observation_id] && is_nil(opts[:trace_id]) ->
+        {:error, :missing_trace_id}
+
+      Enum.count([:trace_id, :session_id, :experiment_id], &opts[&1]) > 1 ->
+        {:error, :conflicting_filter}
+
+      true ->
+        cursor_get("/api/public/v3/scores", opts,
+          fields: :fields,
+          id: :id,
+          name: :name,
+          source: :source,
+          data_type: :dataType,
+          environment: :environment,
+          config_id: :configId,
+          queue_id: :queueId,
+          author_user_id: :authorUserId,
+          value: :value,
+          value_min: :valueMin,
+          value_max: :valueMax,
+          trace_id: :traceId,
+          session_id: :sessionId,
+          observation_id: :observationId,
+          experiment_id: :experimentId,
+          from_timestamp: :fromTimestamp,
+          to_timestamp: :toTimestamp
+        )
+    end
   end
 
   @doc """
@@ -826,25 +789,13 @@ defmodule Langfuse.Client do
   """
   @spec delete_score(String.t()) :: :ok | {:error, term()}
   def delete_score(id) do
-    delete("/api/public/scores/#{URI.encode(id)}")
+    delete("/api/public/scores/#{URI.encode(id, &URI.char_unreserved?/1)}")
   end
 
-  @doc """
-  Deletes a dataset by name.
-
-  This operation is irreversible. All items and runs in the dataset
-  will also be deleted.
-
-  ## Examples
-
-      Langfuse.Client.delete_dataset("qa-evaluation")
-      #=> :ok
-
-  """
-  @spec delete_dataset(String.t()) :: :ok | {:error, term()}
-  def delete_dataset(name) do
-    delete("/api/public/v2/datasets/#{URI.encode(name, &URI.char_unreserved?/1)}")
-  end
+  @doc "Dataset deletion is not supported by the public API. Returns an error without making an HTTP request."
+  @deprecated "Dataset deletion is not supported by the public API."
+  @spec delete_dataset(String.t()) :: {:error, :unsupported_operation}
+  def delete_dataset(_name), do: {:error, :unsupported_operation}
 
   @doc """
   Deletes a dataset item by ID.
@@ -857,13 +808,13 @@ defmodule Langfuse.Client do
   """
   @spec delete_dataset_item(String.t()) :: :ok | {:error, term()}
   def delete_dataset_item(id) do
-    delete("/api/public/v2/dataset-items/#{URI.encode(id)}")
+    delete("/api/public/dataset-items/#{URI.encode(id, &URI.char_unreserved?/1)}")
   end
 
   @doc """
   Lists available models with pricing information.
 
-  Returns both built-in models and custom models you've created.
+  Filter visible models by `:scope` (`PROJECT`, `ORGANIZATION`, or `LANGFUSE`).
 
   ## Options
 
@@ -878,7 +829,7 @@ defmodule Langfuse.Client do
   """
   @spec list_models(keyword()) :: response()
   def list_models(opts \\ []) do
-    params = build_pagination_params(opts)
+    params = build_pagination_params(opts) |> maybe_add_param(:scope, opts[:scope])
     get("/api/public/models", params)
   end
 
@@ -893,7 +844,7 @@ defmodule Langfuse.Client do
   """
   @spec get_model(String.t()) :: response()
   def get_model(id) do
-    get("/api/public/models/#{URI.encode(id)}")
+    get("/api/public/models/#{URI.encode(id, &URI.char_unreserved?/1)}")
   end
 
   @doc """
@@ -906,9 +857,10 @@ defmodule Langfuse.Client do
 
     * `:model_name` - Model identifier (required). Must match what's sent in generations.
     * `:match_pattern` - Regex pattern for matching model names (required).
-    * `:input_price` - Price per input token in USD (required).
-    * `:output_price` - Price per output token in USD (required).
-    * `:total_price` - Fixed price per request (optional, alternative to token pricing).
+    * `:pricing_tiers` - List of API tier maps. Include exactly one default tier
+      with `isDefault: true`, `priority: 0`, `conditions: []`, `name` and `prices`.
+    * `:input_price`, `:output_price` or `:total_price` - Deprecated flat prices
+      in USD. Use instead of, not alongside, `:pricing_tiers`.
     * `:unit` - Pricing unit: "TOKENS", "CHARACTERS", "IMAGES", etc. (default: "TOKENS")
     * `:tokenizer_id` - Tokenizer to use for token counting.
     * `:tokenizer_config` - Tokenizer configuration map.
@@ -918,9 +870,10 @@ defmodule Langfuse.Client do
       Langfuse.Client.create_model(
         model_name: "my-custom-model",
         match_pattern: "my-custom-.*",
-        input_price: 0.0001,
-        output_price: 0.0002,
-        unit: "TOKENS"
+        pricing_tiers: [
+          %{name: "Standard", isDefault: true, priority: 0, conditions: [],
+            prices: %{input: 0.0001, output: 0.0002}}
+        ]
       )
 
   """
@@ -930,11 +883,12 @@ defmodule Langfuse.Client do
       %{
         modelName: Keyword.fetch!(opts, :model_name),
         matchPattern: Keyword.fetch!(opts, :match_pattern),
-        inputPrice: Keyword.fetch!(opts, :input_price),
-        outputPrice: Keyword.fetch!(opts, :output_price)
+        unit: opts[:unit] || "TOKENS"
       }
       |> maybe_put(:totalPrice, opts[:total_price])
-      |> maybe_put(:unit, opts[:unit])
+      |> maybe_put(:inputPrice, opts[:input_price])
+      |> maybe_put(:outputPrice, opts[:output_price])
+      |> maybe_put(:pricingTiers, opts[:pricing_tiers])
       |> maybe_put(:tokenizerId, opts[:tokenizer_id])
       |> maybe_put(:tokenizerConfig, opts[:tokenizer_config])
 
@@ -955,7 +909,7 @@ defmodule Langfuse.Client do
   """
   @spec delete_model(String.t()) :: :ok | {:error, term()}
   def delete_model(id) do
-    delete("/api/public/models/#{URI.encode(id)}")
+    delete("/api/public/models/#{URI.encode(id, &URI.char_unreserved?/1)}")
   end
 
   @doc """
@@ -968,7 +922,7 @@ defmodule Langfuse.Client do
       Langfuse.Client.get("/api/public/health")
       #=> {:ok, %{"status" => "OK"}}
 
-      Langfuse.Client.get("/api/public/traces", limit: 5)
+      Langfuse.Client.get("/api/public/v2/observations", limit: 5)
 
   """
   @spec get(String.t(), keyword()) :: response()
@@ -987,7 +941,7 @@ defmodule Langfuse.Client do
       #=> {:ok, %{"id" => "...", "name" => "my-dataset"}}
 
   """
-  @spec post(String.t(), map()) :: response()
+  @spec post(String.t(), map() | list()) :: response()
   def post(path, body) do
     HTTP.post(path, body)
   end
@@ -1003,64 +957,91 @@ defmodule Langfuse.Client do
   """
   @spec delete(String.t()) :: :ok | {:error, term()}
   def delete(path) do
-    config = Config.get()
-
-    if Config.configured?() do
-      url = config.host <> path
-
-      case Req.delete(
-             url,
-             [auth: {:basic, "#{config.public_key}:#{config.secret_key}"}] ++
-               HTTP.ssl_options(config)
-           ) do
-        {:ok, %Req.Response{status: status}} when status in 200..299 ->
-          :ok
-
-        {:ok, %Req.Response{status: status, body: body}} ->
-          {:error, %{status: status, body: body}}
-
-        {:error, reason} ->
-          {:error, reason}
-      end
-    else
-      {:error, :not_configured}
-    end
+    with {:ok, _} <- HTTP.request(:delete, path, nil), do: :ok
   end
 
-  @doc """
-  Makes a raw PATCH request to the Langfuse API.
-
-  ## Examples
-
-      Langfuse.Client.patch("/api/public/v2/dataset-items/item-123", %{status: "ARCHIVED"})
-      #=> {:ok, %{"id" => "item-123", "status" => "ARCHIVED"}}
-
-  """
+  @doc "Makes a raw PATCH request to the Langfuse API."
   @spec patch(String.t(), map()) :: response()
-  def patch(path, body) do
-    config = Config.get()
+  def patch(path, body), do: HTTP.request(:patch, path, body)
 
-    if Config.configured?() do
-      url = config.host <> path
-
-      case Req.patch(
-             url,
-             [json: body, auth: {:basic, "#{config.public_key}:#{config.secret_key}"}] ++
-               HTTP.ssl_options(config)
-           ) do
-        {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
-          {:ok, resp_body}
-
-        {:ok, %Req.Response{status: status, body: resp_body}} ->
-          {:error, %{status: status, body: resp_body}}
-
-        {:error, reason} ->
-          {:error, reason}
-      end
+  defp cursor_get(path, opts, fields, extra \\ []) do
+    if opts[:page] do
+      {:error, :unsupported_page}
     else
-      {:error, :not_configured}
+      params =
+        for {key, param} <- [cursor: :cursor, limit: :limit] ++ fields,
+            value <- [opts[key]],
+            not is_nil(value),
+            do: {param, query_value(key, value)}
+
+      get(path, params ++ extra)
     end
   end
+
+  defp filtered_cursor_get(path, opts, fields) do
+    with {:ok, opts} <- filters(opts, [], nil), do: cursor_get(path, opts, fields)
+  end
+
+  defp query_value(:fields, value) do
+    value
+    |> List.wrap()
+    |> Enum.join(",")
+    |> String.split(",")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+    |> Enum.join(",")
+  end
+
+  defp query_value(_, value) when is_list(value), do: Enum.join(value, ",")
+  defp query_value(_, value), do: value
+
+  defp string_filter(column, value),
+    do: %{column: column, type: "string", operator: "=", value: value}
+
+  defp filters(opts, extra, fixed) do
+    if extra == [] and is_nil(opts[:filter]),
+      do: {:ok, opts},
+      else: encode_filters(opts, extra, fixed)
+  end
+
+  defp encode_filters(opts, extra, fixed) do
+    with {:ok, list} when is_list(list) <- decode_filter(opts[:filter]),
+         :ok <- validate_filters(list, List.wrap(fixed)),
+         {:ok, json} <- Jason.encode(extra ++ list, maps: :strict) do
+      {:ok, Keyword.put(opts, :filter, json)}
+    else
+      {:error, :conflicting_filter} = error -> error
+      _ -> {:error, :invalid_filter}
+    end
+  end
+
+  defp validate_filters([], _), do: :ok
+
+  defp validate_filters([filter | rest], fixed) when is_map(filter) do
+    column = Map.get(filter, :column) || Map.get(filter, "column")
+
+    case column do
+      value when is_binary(value) and value != "" ->
+        check_column(value, fixed, rest)
+
+      value when is_atom(value) and value not in [nil, true, false] ->
+        check_column(Atom.to_string(value), fixed, rest)
+
+      _ ->
+        {:error, :invalid_filter}
+    end
+  end
+
+  defp validate_filters(_, _), do: {:error, :invalid_filter}
+
+  defp check_column(column, fixed, rest) do
+    if column in fixed, do: {:error, :conflicting_filter}, else: validate_filters(rest, fixed)
+  end
+
+  defp decode_filter(nil), do: {:ok, []}
+  defp decode_filter(json) when is_binary(json), do: Jason.decode(json)
+  defp decode_filter(list), do: {:ok, list}
 
   defp build_pagination_params(opts) do
     []

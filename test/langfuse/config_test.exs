@@ -5,11 +5,13 @@ defmodule Langfuse.ConfigTest do
 
   setup do
     original_config = %{
+      project_id: Application.get_env(:langfuse, :project_id),
       public_key: Application.get_env(:langfuse, :public_key),
       secret_key: Application.get_env(:langfuse, :secret_key),
       host: Application.get_env(:langfuse, :host),
       environment: Application.get_env(:langfuse, :environment),
       flush_interval: Application.get_env(:langfuse, :flush_interval),
+      max_queue_size: Application.get_env(:langfuse, :max_queue_size),
       batch_size: Application.get_env(:langfuse, :batch_size),
       max_retries: Application.get_env(:langfuse, :max_retries),
       enabled: Application.get_env(:langfuse, :enabled),
@@ -19,10 +21,10 @@ defmodule Langfuse.ConfigTest do
 
     on_exit(fn ->
       Enum.each(original_config, fn {key, value} ->
-        if value do
-          Application.put_env(:langfuse, key, value)
-        else
+        if is_nil(value) do
           Application.delete_env(:langfuse, key)
+        else
+          Application.put_env(:langfuse, key, value)
         end
       end)
 
@@ -30,6 +32,35 @@ defmodule Langfuse.ConfigTest do
     end)
 
     :ok
+  end
+
+  test "blank environment overrides fall back to application settings" do
+    for name <- ~w(LANGFUSE_HOST LANGFUSE_CACERTFILE LANGFUSE_ENVIRONMENT) do
+      previous = System.get_env(name)
+
+      on_exit(fn ->
+        if previous, do: System.put_env(name, previous), else: System.delete_env(name)
+      end)
+
+      System.put_env(name, "  ")
+    end
+
+    Application.put_env(:langfuse, :host, "https://example.com///")
+    Application.put_env(:langfuse, :cacertfile, "")
+    Application.put_env(:langfuse, :environment, "prod")
+    assert Config.get(:host) == "https://example.com"
+    assert Config.get(:environment) == "prod"
+    assert Config.get(:cacertfile) == nil
+  end
+
+  test "queue size defaults to 2048 and invalid integer settings identify the key" do
+    assert Config.get(:max_queue_size) == 2048
+
+    for {key, value} <- [max_queue_size: 0, batch_size: "12x", max_retries: -1] do
+      Application.put_env(:langfuse, key, value)
+      assert_raise ArgumentError, ~r/#{key}/, fn -> Config.get(key) end
+      Application.delete_env(:langfuse, key)
+    end
   end
 
   describe "get/0" do
@@ -101,6 +132,19 @@ defmodule Langfuse.ConfigTest do
   end
 
   describe "configured?/0" do
+    test "credentials are selected consistently without a config server" do
+      Application.put_env(:langfuse, :secret_key, "test-secret")
+      Application.put_env(:langfuse, :project_id, "  ")
+      Application.delete_env(:langfuse, :public_key)
+      Config.reload()
+      refute Config.configured?()
+      Application.put_env(:langfuse, :public_key, "test-public")
+      assert Config.auth(Config.get()) == {:basic, "test-public", "test-secret"}
+      Application.put_env(:langfuse, :project_id, "project")
+      assert Config.auth(Config.get()) == {:bearer, "test-secret", "project"}
+      refute Process.whereis(Config)
+    end
+
     test "returns true when both keys are set" do
       Application.put_env(:langfuse, :public_key, "pk-test")
       Application.put_env(:langfuse, :secret_key, "sk-test")

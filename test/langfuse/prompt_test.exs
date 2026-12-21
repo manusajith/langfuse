@@ -171,6 +171,20 @@ defmodule Langfuse.PromptTest do
     end
   end
 
+  test "purges expired entries without evicting live prompts" do
+    expired = {"expired", nil, nil, true}
+    live = {"live", nil, nil, true}
+    Prompt.Cache.put(expired, %Prompt{}, 0)
+    Prompt.Cache.put(live, %Prompt{}, 60_000)
+    on_exit(fn -> Prompt.invalidate_all() end)
+
+    send(Prompt.Cache, :purge)
+    :sys.get_state(Prompt.Cache)
+
+    refute :ets.member(:langfuse_prompt_cache, expired)
+    assert :ets.member(:langfuse_prompt_cache, live)
+  end
+
   describe "invalidate/2" do
     test "returns :ok for non-existent cache" do
       assert Prompt.invalidate("non-existent") == :ok
@@ -185,12 +199,6 @@ defmodule Langfuse.PromptTest do
     end
 
     test "invalidates cached prompt" do
-      try do
-        :ets.new(:langfuse_prompt_cache, [:set, :public, :named_table])
-      rescue
-        ArgumentError -> :ok
-      end
-
       prompt = %Prompt{
         name: "cached",
         version: 1,
@@ -212,12 +220,6 @@ defmodule Langfuse.PromptTest do
     end
 
     test "invalidates versioned cache entries across resolve variants" do
-      try do
-        :ets.new(:langfuse_prompt_cache, [:set, :public, :named_table])
-      rescue
-        ArgumentError -> :ok
-      end
-
       prompt = %Prompt{
         name: "cached",
         version: 2,
@@ -244,12 +246,6 @@ defmodule Langfuse.PromptTest do
     end
 
     test "invalidates labeled cache entries across resolve variants" do
-      try do
-        :ets.new(:langfuse_prompt_cache, [:set, :public, :named_table])
-      rescue
-        ArgumentError -> :ok
-      end
-
       prompt = %Prompt{
         name: "cached",
         version: 2,
@@ -282,12 +278,6 @@ defmodule Langfuse.PromptTest do
     end
 
     test "clears all cached prompts" do
-      try do
-        :ets.new(:langfuse_prompt_cache, [:set, :public, :named_table])
-      rescue
-        ArgumentError -> :ok
-      end
-
       prompt = %Prompt{
         name: "test",
         version: 1,
@@ -355,6 +345,50 @@ defmodule Langfuse.PromptTest do
       end)
 
       {:ok, bypass: bypass}
+    end
+
+    test "emits cache events and times only actual fetches", %{bypass: bypass} do
+      events = [
+        [:langfuse, :prompt, :cache, :miss],
+        [:langfuse, :prompt, :cache, :hit],
+        [:langfuse, :prompt, :fetch, :start],
+        [:langfuse, :prompt, :fetch, :stop]
+      ]
+
+      ref = :telemetry_test.attach_event_handlers(self(), events)
+      on_exit(fn -> :telemetry.detach(ref) end)
+
+      Bypass.expect_once(bypass, "GET", "/api/public/v2/prompts/example", fn conn ->
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.resp(200, Jason.encode!(%{name: "example", version: 2, prompt: "hi"}))
+      end)
+
+      assert {:ok, _} = Prompt.get("example", version: 2)
+      assert_received {[:langfuse, :prompt, :cache, :miss], ^ref, %{count: 1}, %{name: "example"}}
+
+      assert_received {[:langfuse, :prompt, :fetch, :start], ^ref, %{system_time: time},
+                       %{name: "example", version: 2, label: nil}}
+
+      assert is_integer(time)
+
+      assert_received {[:langfuse, :prompt, :fetch, :stop], ^ref, %{duration: duration},
+                       %{result: :ok}}
+
+      assert is_integer(duration) and duration >= 0
+
+      assert {:ok, _} = Prompt.get("example", version: 2)
+      assert_received {[:langfuse, :prompt, :cache, :hit], ^ref, %{count: 1}, %{name: "example"}}
+      refute_received {_, ^ref, _, _}
+
+      Bypass.expect_once(bypass, "GET", "/api/public/v2/prompts/missing", fn conn ->
+        Plug.Conn.resp(conn, 404, "not found")
+      end)
+
+      assert {:error, :not_found} = Prompt.fetch("missing")
+      assert_received {[:langfuse, :prompt, :fetch, :start], ^ref, _, %{name: "missing"}}
+      assert_received {[:langfuse, :prompt, :fetch, :stop], ^ref, _, %{result: :error}}
+      refute_received {_, ^ref, _, _}
     end
 
     test "fetch/2 fetches prompt from API", %{bypass: bypass} do
@@ -447,7 +481,25 @@ defmodule Langfuse.PromptTest do
       assert is_list(prompt.prompt)
     end
 
-    test "get/2 caches prompts", %{bypass: bypass} do
+    test "cached prompts are isolated by project", %{bypass: bypass} do
+      Bypass.expect(bypass, "GET", "/api/public/v2/prompts/shared", fn conn ->
+        [auth] = Plug.Conn.get_req_header(conn, "authorization")
+        "Basic " <> encoded = auth
+        [project, _] = String.split(Base.decode64!(encoded), ":")
+        body = %{name: "shared", version: 1, type: "text", prompt: project}
+
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.resp(200, Jason.encode!(body))
+      end)
+
+      for project <- ["pk-a", "pk-b"] do
+        Application.put_env(:langfuse, :public_key, project)
+        assert {:ok, %{prompt: ^project}} = Prompt.get("shared")
+      end
+    end
+
+    test "get/2 caches prompts beyond the lifetime of the first caller", %{bypass: bypass} do
       Bypass.expect_once(bypass, "GET", "/api/public/v2/prompts/cached-prompt", fn conn ->
         conn
         |> Plug.Conn.put_resp_content_type("application/json")
@@ -457,7 +509,11 @@ defmodule Langfuse.PromptTest do
         )
       end)
 
-      assert {:ok, prompt1} = Prompt.get("cached-prompt")
+      task = Task.async(fn -> Prompt.get("cached-prompt") end)
+      monitor = Process.monitor(task.pid)
+      assert {:ok, prompt1} = Task.await(task)
+      assert_receive {:DOWN, ^monitor, :process, _, _}
+      assert :ets.info(:langfuse_prompt_cache, :owner) == Process.whereis(Prompt.Cache)
       assert {:ok, prompt2} = Prompt.get("cached-prompt")
 
       assert prompt1.name == prompt2.name

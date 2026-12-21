@@ -58,13 +58,13 @@ defmodule Langfuse.Generation do
 
   """
 
-  alias Langfuse.{Ingestion, Span, Trace}
+  alias Langfuse.{Observation, OTLP, Trace}
 
   @typedoc "Log level for the observation."
   @type level :: :debug | :default | :warning | :error
 
   @typedoc "Valid parent types for a generation."
-  @type parent :: Trace.t() | Span.t() | t()
+  @type parent :: Langfuse.parent()
 
   @typedoc """
   Token usage and cost information.
@@ -104,7 +104,7 @@ defmodule Langfuse.Generation do
           optional(:prompt_tokens) => non_neg_integer(),
           optional(:completion_tokens) => non_neg_integer(),
           optional(:total_tokens) => non_neg_integer(),
-          optional(atom()) => term()
+          optional(atom() | String.t()) => term()
         }
 
   @typedoc """
@@ -116,6 +116,9 @@ defmodule Langfuse.Generation do
   @type t :: %__MODULE__{
           id: String.t(),
           trace_id: String.t(),
+          trace: Trace.t(),
+          root_id: String.t(),
+          exported: reference(),
           parent_observation_id: String.t() | nil,
           name: String.t(),
           model: String.t() | nil,
@@ -134,10 +137,13 @@ defmodule Langfuse.Generation do
           version: String.t() | nil
         }
 
-  @enforce_keys [:id, :trace_id, :name, :start_time]
+  @enforce_keys [:id, :trace_id, :trace, :root_id, :name, :start_time, :exported]
   defstruct [
     :id,
     :trace_id,
+    :trace,
+    :root_id,
+    :exported,
     :parent_observation_id,
     :name,
     :model,
@@ -157,11 +163,10 @@ defmodule Langfuse.Generation do
   ]
 
   @doc """
-  Creates a new generation and enqueues it for ingestion.
+  Creates a new generation.
 
   The generation is created as a child of the given parent (trace, span,
-  or another generation). It is immediately queued for asynchronous
-  delivery to Langfuse.
+  or another generation). It is exported once its end time is set. Open handles are node-local and must not be serialized.
 
   ## Options
 
@@ -184,12 +189,12 @@ defmodule Langfuse.Generation do
 
   ## Examples
 
-      iex> trace = Langfuse.Trace.new(name: "test", id: "trace-1")
+      iex> trace = Langfuse.Trace.new(name: "test", id: "0123456789abcdef0123456789abcdef")
       iex> gen = Langfuse.Generation.new(trace, name: "llm", model: "gpt-4")
       iex> gen.model
       "gpt-4"
       iex> gen.trace_id
-      "trace-1"
+      "0123456789abcdef0123456789abcdef"
 
       iex> trace = Langfuse.Trace.new(name: "test")
       iex> gen = Langfuse.Generation.new(trace,
@@ -205,16 +210,20 @@ defmodule Langfuse.Generation do
   @spec new(parent(), keyword()) :: t()
   def new(parent, opts) do
     name = Keyword.fetch!(opts, :name)
-    {trace_id, parent_observation_id} = extract_parent_ids(parent)
+    id = OTLP.id(opts[:id], 8)
+    {trace, root_id, parent_id} = Observation.context(parent, id)
 
     generation = %__MODULE__{
-      id: opts[:id] || generate_id(),
-      trace_id: trace_id,
-      parent_observation_id: parent_observation_id,
+      id: id,
+      root_id: root_id,
+      exported: :atomics.new(1, []),
+      trace_id: trace.id,
+      trace: trace,
+      parent_observation_id: parent_id,
       name: name,
       model: opts[:model],
       model_parameters: opts[:model_parameters],
-      start_time: opts[:start_time] || DateTime.utc_now(),
+      start_time: opts[:start_time] || trace.root_start_time || DateTime.utc_now(),
       end_time: opts[:end_time],
       completion_start_time: opts[:completion_start_time],
       input: opts[:input],
@@ -228,12 +237,11 @@ defmodule Langfuse.Generation do
       version: opts[:version]
     }
 
-    enqueue_event(generation, :create)
-    generation
+    Observation.export_if_complete(generation)
   end
 
   @doc """
-  Updates an existing generation and enqueues the update for ingestion.
+  Updates an existing generation locally.
 
   Commonly used to add output and usage after receiving the model response.
 
@@ -264,25 +272,7 @@ defmodule Langfuse.Generation do
 
   """
   @spec update(t(), keyword()) :: t()
-  def update(%__MODULE__{} = generation, opts) do
-    updated =
-      generation
-      |> maybe_update(:name, opts)
-      |> maybe_update(:model, opts)
-      |> maybe_update(:model_parameters, opts)
-      |> maybe_update(:end_time, opts)
-      |> maybe_update(:completion_start_time, opts)
-      |> maybe_update(:input, opts)
-      |> maybe_update(:output, opts)
-      |> maybe_update(:usage, opts)
-      |> maybe_update(:metadata, opts)
-      |> maybe_update(:level, opts)
-      |> maybe_update(:status_message, opts)
-      |> maybe_update(:version, opts)
-
-    enqueue_event(updated, :update)
-    updated
-  end
+  def update(%__MODULE__{} = generation, opts), do: Observation.update(generation, opts)
 
   @doc """
   Ends the generation by setting its end time to now.
@@ -299,6 +289,8 @@ defmodule Langfuse.Generation do
 
   """
   @spec end_generation(t()) :: t()
+  def end_generation(%__MODULE__{end_time: time} = ended) when not is_nil(time), do: ended
+
   def end_generation(%__MODULE__{} = generation) do
     update(generation, end_time: DateTime.utc_now())
   end
@@ -309,9 +301,9 @@ defmodule Langfuse.Generation do
   ## Examples
 
       iex> trace = Langfuse.Trace.new(name: "test")
-      iex> gen = Langfuse.Generation.new(trace, name: "llm", id: "gen-123")
+      iex> gen = Langfuse.Generation.new(trace, name: "llm", id: "0123456789abcdef")
       iex> Langfuse.Generation.get_id(gen)
-      "gen-123"
+      "0123456789abcdef"
 
   """
   @spec get_id(t()) :: String.t()
@@ -322,65 +314,20 @@ defmodule Langfuse.Generation do
 
   ## Examples
 
-      iex> trace = Langfuse.Trace.new(name: "test", id: "trace-456")
+      iex> trace = Langfuse.Trace.new(name: "test", id: "0123456789abcdef0123456789abcdef")
       iex> gen = Langfuse.Generation.new(trace, name: "llm")
       iex> Langfuse.Generation.get_trace_id(gen)
-      "trace-456"
+      "0123456789abcdef0123456789abcdef"
 
   """
   @spec get_trace_id(t()) :: String.t()
   def get_trace_id(%__MODULE__{trace_id: trace_id}), do: trace_id
 
-  defp extract_parent_ids(%Trace{id: trace_id}), do: {trace_id, nil}
-  defp extract_parent_ids(%Span{trace_id: trace_id, id: id}), do: {trace_id, id}
-  defp extract_parent_ids(%__MODULE__{trace_id: trace_id, id: id}), do: {trace_id, id}
-
-  defp enqueue_event(generation, type) do
-    event = %{
-      id: generate_id(),
-      type: event_type(type),
-      timestamp: DateTime.to_iso8601(DateTime.utc_now()),
-      body: to_body(generation)
-    }
-
-    Ingestion.enqueue(event)
-  end
-
-  defp event_type(:create), do: "generation-create"
-  defp event_type(:update), do: "generation-update"
-
-  defp to_body(gen) do
-    %{
-      id: gen.id,
-      traceId: gen.trace_id,
-      name: gen.name,
-      startTime: DateTime.to_iso8601(gen.start_time)
-    }
-    |> maybe_put(:parentObservationId, gen.parent_observation_id)
-    |> maybe_put(:model, gen.model)
-    |> maybe_put(:modelParameters, gen.model_parameters)
-    |> maybe_put(:endTime, gen.end_time && DateTime.to_iso8601(gen.end_time))
-    |> maybe_put(
-      :completionStartTime,
-      gen.completion_start_time && DateTime.to_iso8601(gen.completion_start_time)
-    )
-    |> maybe_put(:input, gen.input)
-    |> maybe_put(:output, gen.output)
-    |> maybe_put(:usage, format_usage(gen.usage))
-    |> maybe_put(:metadata, gen.metadata)
-    |> maybe_put(:level, gen.level && level_to_string(gen.level))
-    |> maybe_put(:statusMessage, gen.status_message)
-    |> maybe_put(:promptName, gen.prompt_name)
-    |> maybe_put(:promptVersion, gen.prompt_version)
-    |> maybe_put(:version, gen.version)
-    |> maybe_put(:environment, Langfuse.Config.get(:environment))
-  end
-
   @doc """
   Formats usage data for the Langfuse API.
 
-  Converts Elixir-style snake_case keys to camelCase and handles
-  OpenAI-compatible field mappings.
+  Accepts atom and string keys. Maps OpenAI token aliases and preserves
+  custom pricing keys exactly as strings.
 
   ## Examples
 
@@ -397,73 +344,30 @@ defmodule Langfuse.Generation do
       %{input: 100, output: 50}
 
       iex> Langfuse.Generation.format_usage(%{cache_read_input_tokens: 50, reasoning_tokens: 100})
-      %{cacheReadInputTokens: 50, reasoningTokens: 100}
+      %{"cache_read_input_tokens" => 50, "reasoning_tokens" => 100}
 
   """
   @spec format_usage(usage() | nil) :: map() | nil
   def format_usage(nil), do: nil
 
   def format_usage(usage) when is_map(usage) do
-    known_keys = [
-      :input,
-      :output,
-      :total,
-      :unit,
-      :input_cost,
-      :output_cost,
-      :total_cost,
-      :prompt_tokens,
-      :completion_tokens,
-      :total_tokens
-    ]
+    usage = Map.new(usage, fn {key, value} -> {to_string(key), value} end)
 
-    base =
-      %{}
-      |> maybe_put(:input, usage[:input] || usage[:prompt_tokens])
-      |> maybe_put(:output, usage[:output] || usage[:completion_tokens])
-      |> maybe_put(:total, usage[:total] || usage[:total_tokens])
-      |> maybe_put(:unit, usage[:unit])
-      |> maybe_put(:inputCost, usage[:input_cost])
-      |> maybe_put(:outputCost, usage[:output_cost])
-      |> maybe_put(:totalCost, usage[:total_cost])
+    extras =
+      Map.drop(
+        usage,
+        ~w(input output total prompt_tokens completion_tokens total_tokens unit input_cost output_cost total_cost)
+      )
 
-    extra_keys = Map.keys(usage) -- known_keys
-
-    Enum.reduce(extra_keys, base, fn key, acc ->
-      camel_key = to_camel_case(key)
-      maybe_put(acc, camel_key, usage[key])
-    end)
-  end
-
-  defp to_camel_case(atom) when is_atom(atom) do
-    atom
-    |> Atom.to_string()
-    |> to_camel_case_string()
-    |> String.to_atom()
-  end
-
-  defp to_camel_case_string(string) do
-    [first | rest] = String.split(string, "_")
-    Enum.join([first | Enum.map(rest, &String.capitalize/1)])
-  end
-
-  defp level_to_string(:debug), do: "DEBUG"
-  defp level_to_string(:default), do: "DEFAULT"
-  defp level_to_string(:warning), do: "WARNING"
-  defp level_to_string(:error), do: "ERROR"
-
-  defp maybe_put(map, _key, nil), do: map
-  defp maybe_put(map, _key, map_val) when map_val == %{}, do: map
-  defp maybe_put(map, key, value), do: Map.put(map, key, value)
-
-  defp maybe_update(gen, key, opts) do
-    case Keyword.get(opts, key) do
-      nil -> gen
-      value -> Map.put(gen, key, value)
-    end
-  end
-
-  defp generate_id do
-    Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
+    Map.merge(extras, %{
+      input: usage["input"] || usage["prompt_tokens"],
+      output: usage["output"] || usage["completion_tokens"],
+      total: usage["total"] || usage["total_tokens"],
+      unit: usage["unit"],
+      inputCost: usage["input_cost"],
+      outputCost: usage["output_cost"],
+      totalCost: usage["total_cost"]
+    })
+    |> Map.reject(fn {_, v} -> is_nil(v) or v == %{} end)
   end
 end

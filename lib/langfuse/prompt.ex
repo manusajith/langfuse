@@ -51,7 +51,8 @@ defmodule Langfuse.Prompt do
 
   """
 
-  alias Langfuse.HTTP
+  alias Langfuse.{Config, HTTP}
+  alias Langfuse.Prompt.Cache
 
   @typedoc "Prompt type: text or chat."
   @type prompt_type :: :text | :chat
@@ -124,18 +125,25 @@ defmodule Langfuse.Prompt do
   """
   @spec get(String.t(), keyword()) :: {:ok, t()} | {:error, term()}
   def get(name, opts \\ []) do
-    cache_key = cache_key(name, opts)
+    config = Config.get()
+
+    cache_key =
+      {name, opts[:version], opts[:label], {Config.destination(config), opts[:resolve] != false}}
+
     cache_ttl = Keyword.get(opts, :cache_ttl, 60_000)
     fallback = Keyword.get(opts, :fallback)
 
-    case get_cached(cache_key) do
+    case Cache.get(cache_key) do
       {:ok, prompt} ->
+        :telemetry.execute([:langfuse, :prompt, :cache, :hit], %{count: 1}, metadata(name, opts))
         {:ok, prompt}
 
       :miss ->
-        case fetch_prompt(name, opts) do
+        :telemetry.execute([:langfuse, :prompt, :cache, :miss], %{count: 1}, metadata(name, opts))
+
+        case fetch(name, opts, config) do
           {:ok, prompt} ->
-            cache_prompt(cache_key, prompt, cache_ttl)
+            Cache.put(cache_key, prompt, cache_ttl)
             {:ok, prompt}
 
           error ->
@@ -198,9 +206,31 @@ defmodule Langfuse.Prompt do
 
   """
   @spec fetch(String.t(), keyword()) :: {:ok, t()} | {:error, term()}
-  def fetch(name, opts \\ []) do
-    fetch_prompt(name, opts)
+  def fetch(name, opts \\ []), do: fetch(name, opts, Config.get())
+
+  defp fetch(name, opts, config) do
+    metadata = metadata(name, opts)
+    start = System.monotonic_time()
+
+    :telemetry.execute(
+      [:langfuse, :prompt, :fetch, :start],
+      %{system_time: System.system_time()},
+      metadata
+    )
+
+    {status, _} = result = fetch_prompt(name, opts, config)
+    duration = System.monotonic_time() - start
+
+    :telemetry.execute(
+      [:langfuse, :prompt, :fetch, :stop],
+      %{duration: duration},
+      Map.put(metadata, :result, status)
+    )
+
+    result
   end
+
+  defp metadata(name, opts), do: %{name: name, version: opts[:version], label: opts[:label]}
 
   @doc """
   Compiles a prompt by substituting variables.
@@ -264,8 +294,8 @@ defmodule Langfuse.Prompt do
     %{prompt_name: name, prompt_version: version}
   end
 
-  defp fetch_prompt(name, opts) do
-    case HTTP.get_prompt(name, opts) do
+  defp fetch_prompt(name, opts, config) do
+    case HTTP.get_prompt(name, opts, config) do
       {:ok, data} ->
         {:ok, parse_prompt(data)}
 
@@ -326,13 +356,7 @@ defmodule Langfuse.Prompt do
   """
   @spec invalidate(String.t(), keyword()) :: :ok
   def invalidate(name, opts \\ []) do
-    if opts[:version] || opts[:label] do
-      delete_cache_entries(name, opts[:version], opts[:label])
-    else
-      delete_cache_by_name(name)
-    end
-
-    :ok
+    Cache.invalidate(name, opts)
   end
 
   @doc """
@@ -348,67 +372,5 @@ defmodule Langfuse.Prompt do
 
   """
   @spec invalidate_all() :: :ok
-  def invalidate_all do
-    try do
-      :ets.delete_all_objects(:langfuse_prompt_cache)
-    rescue
-      ArgumentError -> :ok
-    end
-
-    :ok
-  end
-
-  defp cache_key(name, opts) do
-    version = opts[:version]
-    label = opts[:label]
-    resolve = if(opts[:resolve] == false, do: false, else: true)
-    {name, version, label, resolve}
-  end
-
-  defp delete_cache_entries(name, version, label) do
-    :ets.match_delete(
-      :langfuse_prompt_cache,
-      {{name, cache_match(version), cache_match(label), :_}, :_, :_}
-    )
-  rescue
-    ArgumentError -> :ok
-  end
-
-  defp delete_cache_by_name(name) do
-    :ets.match_delete(:langfuse_prompt_cache, {{name, :_, :_, :_}, :_, :_})
-  rescue
-    ArgumentError -> :ok
-  end
-
-  defp cache_match(nil), do: :_
-  defp cache_match(value), do: value
-
-  defp get_cached(key) do
-    case :ets.lookup(:langfuse_prompt_cache, key) do
-      [{^key, prompt, expires_at}] ->
-        if System.monotonic_time(:millisecond) < expires_at do
-          {:ok, prompt}
-        else
-          :ets.delete(:langfuse_prompt_cache, key)
-          :miss
-        end
-
-      [] ->
-        :miss
-    end
-  rescue
-    ArgumentError -> :miss
-  end
-
-  defp cache_prompt(key, prompt, ttl) do
-    expires_at = System.monotonic_time(:millisecond) + ttl
-
-    try do
-      :ets.insert(:langfuse_prompt_cache, {key, prompt, expires_at})
-    rescue
-      ArgumentError ->
-        :ets.new(:langfuse_prompt_cache, [:set, :public, :named_table])
-        :ets.insert(:langfuse_prompt_cache, {key, prompt, expires_at})
-    end
-  end
+  defdelegate invalidate_all(), to: Cache
 end

@@ -6,8 +6,8 @@ defmodule Langfuse.Application do
   @impl true
   def start(_type, _args) do
     children = [
-      Langfuse.Config,
-      Langfuse.Ingestion
+      Langfuse.Prompt.Cache,
+      Supervisor.child_spec(Langfuse.Ingestion, restart: :transient, shutdown: 180_000)
     ]
 
     opts = [strategy: :one_for_one, name: Langfuse.Supervisor]

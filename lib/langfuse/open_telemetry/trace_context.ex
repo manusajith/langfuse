@@ -29,9 +29,9 @@ defmodule Langfuse.OpenTelemetry.TraceContext do
 
   Extract trace context from incoming HTTP headers:
 
-      context = Langfuse.OpenTelemetry.TraceContext.extract(conn.req_headers)
+      {:ok, context} = Langfuse.OpenTelemetry.TraceContext.extract(conn.req_headers)
 
-      {:ok, trace} = Langfuse.trace(
+      trace = Langfuse.trace(
         id: context.trace_id,
         name: "incoming-request",
         metadata: %{parent_span_id: context.parent_id}
@@ -44,7 +44,7 @@ defmodule Langfuse.OpenTelemetry.TraceContext do
 
   """
 
-  @traceparent_regex ~r/^00-([a-f0-9]{32})-([a-f0-9]{16})-([a-f0-9]{2})$/
+  @traceparent_regex ~r/^00-([a-f0-9]{32})-([a-f0-9]{16})-([a-f0-9]{2})\z/
 
   @typedoc "Parsed trace context."
   @type t :: %{
@@ -119,7 +119,8 @@ defmodule Langfuse.OpenTelemetry.TraceContext do
   Generates W3C Trace Context headers for outgoing requests.
 
   Creates `traceparent` and optionally `tracestate` headers for propagating
-  trace context to downstream services.
+  trace context to downstream services. Raises `ArgumentError` unless IDs are
+  nonzero lowercase hexadecimal strings of exactly 32 and 16 digits respectively.
 
   ## Options
 
@@ -128,8 +129,8 @@ defmodule Langfuse.OpenTelemetry.TraceContext do
 
   ## Examples
 
-      iex> Langfuse.OpenTelemetry.TraceContext.inject("abc123def456", "span789")
-      [{"traceparent", "00-abc123def456000000000000000000000-span78900000000000-01"}]
+      iex> Langfuse.OpenTelemetry.TraceContext.inject("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331")
+      [{"traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}]
 
       iex> Langfuse.OpenTelemetry.TraceContext.inject(
       ...>   "0af7651916cd43dd8448eb211c80319c",
@@ -144,11 +145,11 @@ defmodule Langfuse.OpenTelemetry.TraceContext do
     sampled = Keyword.get(opts, :sampled, true)
     tracestate = Keyword.get(opts, :tracestate)
 
-    trace_id_padded = String.pad_trailing(trace_id, 32, "0") |> String.slice(0, 32)
-    span_id_padded = String.pad_trailing(span_id, 16, "0") |> String.slice(0, 16)
+    validate_id!(trace_id, :trace_id, 32)
+    validate_id!(span_id, :span_id, 16)
     flags = if sampled, do: "01", else: "00"
 
-    traceparent = "00-#{trace_id_padded}-#{span_id_padded}-#{flags}"
+    traceparent = "00-#{trace_id}-#{span_id}-#{flags}"
 
     headers = [{"traceparent", traceparent}]
 
@@ -199,11 +200,11 @@ defmodule Langfuse.OpenTelemetry.TraceContext do
 
   ## Examples
 
-      iex> parent = %{trace_id: "abc123", parent_id: "def456", trace_flags: 1, sampled: true, tracestate: nil}
+      iex> parent = %{trace_id: "0af7651916cd43dd8448eb211c80319c", parent_id: "b7ad6b7169203331", trace_flags: 1, sampled: true, tracestate: nil}
       iex> child = Langfuse.OpenTelemetry.TraceContext.child(parent)
       iex> child.trace_id
-      "abc123"
-      iex> child.parent_id != "def456"
+      "0af7651916cd43dd8448eb211c80319c"
+      iex> child.parent_id != "b7ad6b7169203331"
       true
 
   """
@@ -233,11 +234,18 @@ defmodule Langfuse.OpenTelemetry.TraceContext do
     inject(trace_id, parent_id, sampled: sampled, tracestate: context[:tracestate])
   end
 
-  defp parse_traceparent(traceparent, tracestate) do
-    traceparent_lower = String.downcase(traceparent)
+  defp validate_id!(id, field, digits) do
+    unless is_binary(id) and byte_size(id) == digits and id != String.duplicate("0", digits) and
+             Regex.match?(~r/^[a-f0-9]+\z/, id) do
+      raise ArgumentError,
+            "#{field} must be a nonzero #{digits}-digit lowercase hexadecimal string"
+    end
+  end
 
-    case Regex.run(@traceparent_regex, traceparent_lower) do
-      [_, trace_id, parent_id, flags_hex] ->
+  defp parse_traceparent(traceparent, tracestate) do
+    case is_binary(traceparent) && Regex.run(@traceparent_regex, traceparent) do
+      [_, trace_id, parent_id, flags_hex]
+      when trace_id != "00000000000000000000000000000000" and parent_id != "0000000000000000" ->
         {flags, _} = Integer.parse(flags_hex, 16)
 
         {:ok,
@@ -249,7 +257,7 @@ defmodule Langfuse.OpenTelemetry.TraceContext do
            tracestate: tracestate
          }}
 
-      nil ->
+      _ ->
         {:error, :invalid_traceparent}
     end
   end

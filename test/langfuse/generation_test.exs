@@ -6,23 +6,23 @@ defmodule Langfuse.GenerationTest do
 
   describe "new/2" do
     test "creates a generation from a trace" do
-      trace = Trace.new(name: "test-trace", id: "trace-123")
+      trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
       gen = Generation.new(trace, name: "llm-call")
 
       assert gen.name == "llm-call"
-      assert gen.trace_id == "trace-123"
+      assert gen.trace_id == "0123456789abcdef0123456789abcdef"
       assert gen.parent_observation_id == nil
       assert is_binary(gen.id)
       assert %DateTime{} = gen.start_time
     end
 
     test "creates a generation from a span" do
-      trace = Trace.new(name: "test-trace", id: "trace-123")
-      span = Span.new(trace, name: "parent-span", id: "span-123")
+      trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
+      span = Span.new(trace, name: "parent-span", id: "0123456789abcdef")
       gen = Generation.new(span, name: "llm-call")
 
-      assert gen.trace_id == "trace-123"
-      assert gen.parent_observation_id == "span-123"
+      assert gen.trace_id == "0123456789abcdef0123456789abcdef"
+      assert gen.parent_observation_id == "0123456789abcdef"
     end
 
     test "creates a generation with model details" do
@@ -122,74 +122,58 @@ defmodule Langfuse.GenerationTest do
   describe "get_id/1" do
     test "returns the generation id" do
       trace = Trace.new(name: "test-trace")
-      gen = Generation.new(trace, name: "chat", id: "gen-123")
+      gen = Generation.new(trace, name: "chat", id: "0123456789abcdef")
 
-      assert Generation.get_id(gen) == "gen-123"
+      assert Generation.get_id(gen) == "0123456789abcdef"
     end
   end
 
   describe "get_trace_id/1" do
     test "returns the trace id" do
-      trace = Trace.new(name: "test-trace", id: "trace-123")
+      trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
       gen = Generation.new(trace, name: "chat")
 
-      assert Generation.get_trace_id(gen) == "trace-123"
+      assert Generation.get_trace_id(gen) == "0123456789abcdef0123456789abcdef"
     end
   end
 
-  describe "event capture" do
-    test "new/2 sends generation-create event" do
-      {_gen, events} =
-        Helpers.capture_events(fn ->
-          trace = Trace.new(name: "test-trace")
-          Generation.new(trace, name: "llm-call", model: "gpt-4")
-        end)
+  test "propagates context to nested generations and exports the final model response" do
+    {gen, []} =
+      Helpers.capture_events(fn ->
+        Trace.new(name: "chat", user_id: "user", session_id: "session", metadata: %{tier: "pro"})
+        |> Span.new(name: "parent")
+        |> Generation.new(
+          name: "completion",
+          model: "gpt-4",
+          prompt_name: "hello",
+          prompt_version: 2
+        )
+        |> Generation.update(
+          output: %{answer: "yes"},
+          usage: %{prompt_tokens: 3, output: 2, total_cost: 0.1}
+        )
+      end)
 
-      gen_events = Enum.filter(events, &(&1.type == "generation-create"))
-      assert length(gen_events) == 1
-      assert hd(gen_events).body.name == "llm-call"
-      assert hd(gen_events).body.model == "gpt-4"
-    end
+    {_, [%{body: body}]} = Helpers.capture_events(fn -> Generation.end_generation(gen) end)
+    assert body.parentSpanId == gen.parent_observation_id
+    assert body.traceId == gen.trace_id
+    assert Helpers.attr(body, "langfuse.session.id") == "session"
+    assert Helpers.attr(body, "langfuse.user.id") == "user"
+    assert Helpers.attr(body, "langfuse.trace.metadata.tier") == "pro"
+    assert Helpers.attr(body, "langfuse.observation.model.name") == "gpt-4"
+    assert Helpers.attr(body, "langfuse.observation.prompt.version") == "2"
 
-    test "update/2 sends generation-update event" do
-      {_gen, events} =
-        Helpers.capture_events(fn ->
-          trace = Trace.new(name: "test-trace")
-          gen = Generation.new(trace, name: "llm-call")
-          Generation.update(gen, output: %{content: "response"})
-        end)
+    assert Jason.decode!(Helpers.attr(body, "langfuse.observation.output")) == %{
+             "answer" => "yes"
+           }
 
-      update_events = Enum.filter(events, &(&1.type == "generation-update"))
-      assert length(update_events) == 1
-      assert update_events |> hd() |> Map.get(:body) |> Map.get(:output) == %{content: "response"}
-    end
+    assert Jason.decode!(Helpers.attr(body, "langfuse.observation.usage_details")) == %{
+             "input" => 3,
+             "output" => 2
+           }
 
-    test "end_generation/1 sends generation-update event with end_time" do
-      {_gen, events} =
-        Helpers.capture_events(fn ->
-          trace = Trace.new(name: "test-trace")
-          gen = Generation.new(trace, name: "llm-call")
-          Generation.end_generation(gen)
-        end)
-
-      update_events = Enum.filter(events, &(&1.type == "generation-update"))
-      assert length(update_events) == 1
-      assert update_events |> hd() |> Map.get(:body) |> Map.has_key?(:endTime)
-    end
-
-    test "events include required fields" do
-      {_gen, events} =
-        Helpers.capture_events(fn ->
-          trace = Trace.new(name: "test-trace")
-          Generation.new(trace, name: "llm-call")
-        end)
-
-      gen_event = Enum.find(events, &(&1.type == "generation-create"))
-
-      assert is_binary(gen_event.id)
-      assert is_binary(gen_event.timestamp)
-      assert gen_event.type == "generation-create"
-      assert is_map(gen_event.body)
-    end
+    assert Jason.decode!(Helpers.attr(body, "langfuse.observation.cost_details")) == %{
+             "total" => 0.1
+           }
   end
 end

@@ -108,14 +108,7 @@ defmodule Langfuse.Masking do
 
   """
   @spec mask_string(String.t()) :: String.t()
-  def mask_string(string) when is_binary(string) do
-    patterns = get_patterns()
-
-    Enum.reduce(patterns, string, fn {pattern, replacement}, acc ->
-      Regex.replace(pattern, acc, replacement)
-    end)
-  end
-
+  def mask_string(string) when is_binary(string), do: mask_patterns(string, get_config())
   def mask_string(value), do: value
 
   @doc """
@@ -130,19 +123,8 @@ defmodule Langfuse.Masking do
       %{username: "alice", password: "[MASKED]"}
 
   """
-  @spec mask_map(map()) :: map()
-  def mask_map(map) when is_map(map) do
-    mask_keys = get_mask_keys()
-
-    Map.new(map, fn {key, value} ->
-      if should_mask_key?(key, mask_keys) do
-        {key, "[MASKED]"}
-      else
-        {key, do_mask(value, get_config())}
-      end
-    end)
-  end
-
+  @spec mask_map(map()) :: term()
+  def mask_map(map) when is_map(map), do: do_mask(map, get_config())
   def mask_map(value), do: value
 
   @doc """
@@ -160,25 +142,37 @@ defmodule Langfuse.Masking do
     config[:enabled] == true
   end
 
-  defp do_mask(value, config) when is_binary(value) do
-    patterns = config[:patterns] || @default_patterns
+  defp do_mask(%_{} = value, config) do
+    with {:ok, json} <- Jason.encode(value),
+         {:ok, decoded} <- Jason.decode(json) do
+      do_mask(decoded, config)
+    else
+      _ -> "[MASKED]"
+    end
+  end
 
-    Enum.reduce(patterns, value, fn {pattern, replacement}, acc ->
-      Regex.replace(pattern, acc, replacement)
-    end)
+  defp do_mask(value, config) when is_binary(value) do
+    case String.trim_leading(value) do
+      <<head, _::binary>> when head in [?{, ?[] ->
+        case Jason.decode(value) do
+          {:ok, data} -> data |> do_mask(config) |> Jason.encode!()
+          {:error, _} -> mask_patterns(value, config)
+        end
+
+      _ ->
+        mask_patterns(value, config)
+    end
   end
 
   defp do_mask(value, config) when is_map(value) do
-    mask_keys = config[:mask_keys] || @default_mask_keys
-
-    Map.new(value, fn {key, val} ->
-      if should_mask_key?(key, mask_keys) do
-        {key, "[MASKED]"}
-      else
-        {key, do_mask(val, config)}
-      end
-    end)
+    Map.new(value, fn {key, val} -> {key, mask_field(key, val, config)} end)
   end
+
+  defp do_mask({key, val}, config) do
+    [do_mask(key, config), mask_field(key, val, config)]
+  end
+
+  defp do_mask(value, config) when is_tuple(value), do: do_mask(Tuple.to_list(value), config)
 
   defp do_mask(value, config) when is_list(value) do
     Enum.map(value, &do_mask(&1, config))
@@ -186,14 +180,15 @@ defmodule Langfuse.Masking do
 
   defp do_mask(value, _config), do: value
 
-  defp should_mask_key?(key, mask_keys) when is_atom(key) do
-    key in mask_keys or
-      (key |> Atom.to_string() |> String.downcase() |> String.to_atom()) in mask_keys
+  defp mask_field(key, value, config) do
+    if should_mask_key?(key, config[:mask_keys] || @default_mask_keys),
+      do: "[MASKED]",
+      else: do_mask(value, config)
   end
 
-  defp should_mask_key?(key, mask_keys) when is_binary(key) do
-    String.to_atom(key) in mask_keys or
-      (key |> String.downcase() |> String.to_atom()) in mask_keys
+  defp should_mask_key?(key, mask_keys) when is_atom(key) or is_binary(key) do
+    normalized = key |> to_string() |> String.downcase()
+    Enum.any?(mask_keys, &(String.downcase(to_string(&1)) == normalized))
   end
 
   defp should_mask_key?(_key, _mask_keys), do: false
@@ -202,13 +197,9 @@ defmodule Langfuse.Masking do
     Application.get_env(:langfuse, :masking, [])
   end
 
-  defp get_patterns do
-    config = get_config()
-    config[:patterns] || @default_patterns
-  end
-
-  defp get_mask_keys do
-    config = get_config()
-    config[:mask_keys] || @default_mask_keys
+  defp mask_patterns(value, config) do
+    Enum.reduce(config[:patterns] || @default_patterns, value, fn {pattern, replacement}, acc ->
+      Regex.replace(pattern, acc, replacement)
+    end)
   end
 end

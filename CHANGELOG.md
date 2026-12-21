@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
+### Breaking changes
+- Target Langfuse v4. Traces are local context and only completed observations are sent via OTLP/HTTP. Use 32-digit hexadecimal trace IDs and 16-digit observation IDs.
+- Build traces and sessions from observations. Observations v2 and Scores v3 use cursors. Experiments replace dataset runs. See the [migration guide](docs/upgrading-to-0.3.md) for examples and unsupported operations.
+- Send scores separately and return export failures from `flush/1` and `shutdown/0`.
+
+### Added
+- Project-scoped Bearer authentication, experiment attributes, and an opt-in local integration test.
+- Bounded trace and session aggregation with opt-in I/O for lists.
+
+### Fixed
+- Verify credentials against the project endpoint, update prompt labels, and preserve score timestamps and custom usage keys.
+- Bound ingestion, report dropped events, and stop the ingestion worker on explicit shutdown.
+- Keep prompt caching independent of request lifetimes and preserve nested observations and private function visibility.
+- Respect OpenTelemetry sampling, preserve downstream processors when filtering, and surface flush failures.
+- Mask nested JSON and JSON-encodable structs, and prevent duplicate exports from copies of an observation.
+- Reject conflicting lookup filters, fall back to Basic auth for blank project IDs, and avoid blindly replaying mutations on transient errors.
+
 ## [0.2.0] - 2026-03-31
 
 ### Fixed

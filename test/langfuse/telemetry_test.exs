@@ -8,7 +8,9 @@ defmodule Langfuse.TelemetryTest do
       events = Telemetry.events()
 
       assert is_list(events)
-      assert length(events) == 7
+      assert [:langfuse, :ingestion, :drop] in events
+      assert [:langfuse, :prompt, :cache, :hit] in events
+      assert [:langfuse, :prompt, :cache, :miss] in events
 
       assert [:langfuse, :http, :request, :start] in events
       assert [:langfuse, :http, :request, :stop] in events
