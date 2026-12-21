@@ -3,6 +3,13 @@ defmodule Langfuse.OpenTelemetryTest do
 
   alias Langfuse.OpenTelemetry
 
+  test "extracts native OpenTelemetry span context IDs" do
+    ctx = :otel_tracer.non_recording_span(10, 11, 1)
+
+    assert OpenTelemetry.extract_ids(ctx) ==
+             {"0000000000000000000000000000000a", "000000000000000b"}
+  end
+
   describe "extract_trace_context/1" do
     test "extracts valid traceparent header" do
       headers = [{"traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}]
@@ -40,6 +47,21 @@ defmodule Langfuse.OpenTelemetryTest do
 
       assert [{"traceparent", traceparent}] = headers
       assert String.ends_with?(traceparent, "-00")
+    end
+  end
+
+  test "rejects invalid, zero, negative and oversized context IDs" do
+    for ctx <- [
+          {1, 2, 1, [], false},
+          {0, 1, 1, [], true},
+          {1, 0, 1, [], true},
+          {-1, 2, 1, [], true},
+          {Integer.pow(2, 128), 1, 1, [], true},
+          {1, Integer.pow(2, 64), 1, [], true},
+          :otel_tracer.non_recording_span(-1, 2, 1)
+        ] do
+      assert is_nil(OpenTelemetry.extract_ids(ctx))
+      assert {:error, :invalid_context} = OpenTelemetry.trace_from_context(ctx)
     end
   end
 
@@ -151,9 +173,9 @@ defmodule Langfuse.OpenTelemetryTest do
         )
 
       assert config[:otlp_protocol] == :http_protobuf
-      assert config[:otlp_endpoint] == "https://example.langfuse.com/api/public/otel/v1/traces"
+      assert config[:otlp_endpoint] == "https://example.langfuse.com/api/public/otel"
 
-      [{header_key, header_value}] = config[:otlp_headers]
+      {header_key, header_value} = List.keyfind(config[:otlp_headers], "Authorization", 0)
       assert header_key == "Authorization"
       assert String.starts_with?(header_value, "Basic ")
 

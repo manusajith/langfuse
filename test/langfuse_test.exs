@@ -91,10 +91,18 @@ defmodule LangfuseTest do
     end
   end
 
-  describe "shutdown/0" do
+  describe "shutdown/1" do
+    test "accepts a caller-supplied drain timeout" do
+      assert :ok = Langfuse.shutdown(timeout: 5_000)
+      refute Process.whereis(Langfuse.Ingestion)
+      assert {:ok, _} = Supervisor.restart_child(Langfuse.Supervisor, Langfuse.Ingestion)
+    end
+
     test "returns :ok" do
       capture_log(fn ->
         assert :ok = Langfuse.shutdown()
+        refute Process.whereis(Langfuse.Ingestion)
+        assert {:ok, _} = Supervisor.restart_child(Langfuse.Supervisor, Langfuse.Ingestion)
       end)
     end
   end
@@ -134,13 +142,17 @@ defmodule LangfuseTest do
           :done
         end)
 
-      assert Enum.any?(events, &(&1.type == "trace-create"))
-      assert Enum.any?(events, &(&1.type == "span-create"))
-      assert Enum.any?(events, &(&1.type == "span-update"))
-      assert Enum.any?(events, &(&1.type == "generation-create"))
-      assert Enum.any?(events, &(&1.type == "generation-update"))
-      assert Enum.any?(events, &(&1.type == "score-create"))
-      assert Enum.any?(events, &(&1.type == "event-create"))
+      assert Enum.map(events, & &1.type) == [
+               "otlp",
+               "otlp",
+               "score-create",
+               "score-create",
+               "otlp"
+             ]
+
+      event = List.last(events).body
+      assert event.startTimeUnixNano == event.endTimeUnixNano
+      assert Helpers.attr(event, "langfuse.observation.type") == "event"
     end
 
     test "nested spans" do
@@ -156,13 +168,13 @@ defmodule LangfuseTest do
           _outer_span = Langfuse.end_observation(outer_span)
         end)
 
-      span_events = Enum.filter(events, &(&1.type == "span-create"))
+      span_events = Enum.filter(events, &(&1.type == "otlp"))
       assert length(span_events) == 2
 
       inner_event = Enum.find(span_events, &(&1.body.name == "inner"))
       outer_event = Enum.find(span_events, &(&1.body.name == "outer"))
 
-      assert inner_event.body.parentObservationId == outer_event.body.id
+      assert inner_event.body.parentSpanId == outer_event.body.spanId
     end
   end
 end

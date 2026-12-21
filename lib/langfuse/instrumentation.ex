@@ -42,7 +42,7 @@ defmodule Langfuse.Instrumentation do
     * `:capture_input` - Whether to capture function arguments (default: true)
     * `:capture_output` - Whether to capture return value (default: true)
     * `:model` - Model name (for generations)
-    * `:metadata` - Static metadata to include
+    * `:metadata` - Static observation metadata
 
   """
 
@@ -77,7 +77,7 @@ defmodule Langfuse.Instrumentation do
       opts ->
         observed = Module.get_attribute(env.module, :langfuse_observed) || []
         arity = length(args)
-        entry = {name, arity, opts}
+        entry = {kind, name, arity, opts}
         Module.put_attribute(env.module, :langfuse_observed, [entry | observed])
         Module.delete_attribute(env.module, :observe)
     end
@@ -90,8 +90,8 @@ defmodule Langfuse.Instrumentation do
     observed = Module.get_attribute(env.module, :langfuse_observed) || []
 
     overrides =
-      for {name, arity, opts} <- observed do
-        generate_wrapper(name, arity, opts)
+      for {kind, name, arity, opts} <- observed do
+        generate_wrapper(kind, name, arity, opts)
       end
 
     quote do
@@ -99,80 +99,95 @@ defmodule Langfuse.Instrumentation do
     end
   end
 
-  defp generate_wrapper(name, arity, opts) do
+  defp generate_wrapper(kind, name, arity, opts) do
     args = Macro.generate_arguments(arity, __MODULE__)
     obs_name = Keyword.get(opts, :name, Atom.to_string(name))
-    as_type = Keyword.get(opts, :as_type, :span)
-    capture_input = Keyword.get(opts, :capture_input, true)
-    capture_output = Keyword.get(opts, :capture_output, true)
-    model = Keyword.get(opts, :model)
-    metadata = Keyword.get(opts, :metadata, %{})
 
     quote do
       defoverridable [{unquote(name), unquote(arity)}]
 
-      def unquote(name)(unquote_splicing(args)) do
-        input =
-          if unquote(capture_input) do
-            unquote(args) |> Enum.with_index() |> Map.new(fn {v, i} -> {"arg#{i}", v} end)
-          else
-            nil
+      unquote(kind)(unquote(name)(unquote_splicing(args))) do
+        Langfuse.Instrumentation.observe(
+          unquote(obs_name),
+          unquote(Macro.escape(opts)),
+          unquote(args),
+          fn ->
+            super(unquote_splicing(args))
           end
-
-        trace = Langfuse.trace(name: unquote(obs_name), metadata: unquote(Macro.escape(metadata)))
-
-        observation =
-          case unquote(as_type) do
-            :generation ->
-              Langfuse.generation(trace,
-                name: unquote(obs_name),
-                model: unquote(model),
-                input: input,
-                metadata: unquote(Macro.escape(metadata))
-              )
-
-            _ ->
-              Langfuse.span(trace,
-                name: unquote(obs_name),
-                input: input,
-                metadata: unquote(Macro.escape(metadata))
-              )
-          end
-
-        try do
-          result = super(unquote_splicing(args))
-
-          output = if unquote(capture_output), do: result, else: nil
-
-          Langfuse.update(observation, output: output)
-          Langfuse.end_observation(observation)
-
-          result
-        rescue
-          e ->
-            Langfuse.update(observation,
-              level: :error,
-              status_message: Exception.message(e)
-            )
-
-            Langfuse.end_observation(observation)
-            reraise e, __STACKTRACE__
-        end
+        )
       end
     end
   end
 
-  @doc """
-  Traces a code block with a new trace and span.
+  @current {__MODULE__, :current_observation}
 
-  Creates a trace with the given name and executes the block within a span.
+  @doc false
+  def observe(name, opts, args, fun) do
+    if Langfuse.OTLP.capture_enabled?() do
+      do_observe(name, opts, args, fun)
+    else
+      fun.()
+    end
+  end
+
+  defp do_observe(name, opts, args, fun) do
+    previous = Process.get(@current)
+
+    parent =
+      previous ||
+        Langfuse.trace(opts |> Keyword.delete(:metadata) |> Keyword.put_new(:name, name))
+
+    input =
+      if args && Keyword.get(opts, :capture_input, true) do
+        args |> Enum.with_index() |> Map.new(fn {value, index} -> {"arg#{index}", value} end)
+      end
+
+    attrs = [name: name, input: input, metadata: opts[:metadata]]
+
+    observation =
+      case opts[:as_type] do
+        :generation -> Langfuse.generation(parent, Keyword.put(attrs, :model, opts[:model]))
+        _ -> Langfuse.span(parent, attrs)
+      end
+
+    Process.put(@current, observation)
+
+    try do
+      fun.()
+    rescue
+      error ->
+        finish(observation, level: :error, status_message: Exception.message(error))
+        reraise error, __STACKTRACE__
+    catch
+      kind, reason ->
+        finish(observation, level: :error, status_message: Exception.format_banner(kind, reason))
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    else
+      result ->
+        output = if Keyword.get(opts, :capture_output, true), do: result
+        finish(observation, output: output)
+        result
+    after
+      if previous, do: Process.put(@current, previous), else: Process.delete(@current)
+    end
+  end
+
+  defp finish(observation, attrs) do
+    observation |> Langfuse.update(attrs) |> Langfuse.end_observation()
+  end
+
+  @doc """
+  Traces a code block within a span.
+
+  Starts a trace unless an `@observe` function or `with_trace` block is already
+  active in this process. Nested calls create child observations on that trace.
   The span automatically captures the block's return value and timing.
 
   ## Options
 
     * `:user_id` - User identifier for the trace
     * `:session_id` - Session identifier for the trace
-    * `:metadata` - Additional metadata
+    * `:metadata` - Additional observation metadata
     * `:tags` - Tags for categorization
 
   ## Examples
@@ -186,32 +201,9 @@ defmodule Langfuse.Instrumentation do
       end
 
   """
-  defmacro with_trace(name, do: block) do
+  defmacro with_trace(name, opts \\ [], do: block) do
     quote do
-      with_trace(unquote(name), [], do: unquote(block))
-    end
-  end
-
-  defmacro with_trace(name, opts, do: block) do
-    quote do
-      trace_opts =
-        [name: unquote(name)]
-        |> Keyword.merge(unquote(opts))
-
-      trace = Langfuse.trace(trace_opts)
-      span = Langfuse.span(trace, name: unquote(name))
-
-      try do
-        result = unquote(block)
-        Langfuse.update(span, output: result)
-        Langfuse.end_observation(span)
-        result
-      rescue
-        e ->
-          Langfuse.update(span, level: :error, status_message: Exception.message(e))
-          Langfuse.end_observation(span)
-          reraise e, __STACKTRACE__
-      end
+      Langfuse.Instrumentation.observe(unquote(name), unquote(opts), nil, fn -> unquote(block) end)
     end
   end
 end

@@ -75,6 +75,9 @@ defmodule Langfuse do
 
   alias Langfuse.Ingestion
 
+  @typedoc "A trace or an observation that can have children."
+  @type parent :: Langfuse.Trace.t() | Langfuse.Span.t() | Langfuse.Generation.t()
+
   @doc """
   Creates a new trace.
 
@@ -84,7 +87,8 @@ defmodule Langfuse do
   ## Options
 
     * `:name` - Name of the trace (required)
-    * `:id` - Custom trace ID. Auto-generated if not provided.
+    * `:experiment` - Experiment item context (see `Langfuse.Trace.new/1`).
+    * `:id` - Nonzero 32-digit hexadecimal trace ID. Auto-generated if not provided.
     * `:user_id` - User identifier for filtering and analytics.
     * `:session_id` - Session identifier for grouping related traces.
     * `:metadata` - Arbitrary metadata as a map.
@@ -116,7 +120,7 @@ defmodule Langfuse do
   defdelegate trace(opts), to: Langfuse.Trace, as: :new
 
   @doc """
-  Creates a span within a trace or parent span.
+  Creates a span within a trace, span or generation.
 
   Spans represent units of work with a start and end time. Use spans
   for operations like data retrieval, preprocessing, or any logical
@@ -125,7 +129,7 @@ defmodule Langfuse do
   ## Options
 
     * `:name` - Name of the span (required)
-    * `:id` - Custom span ID. Auto-generated if not provided.
+    * `:id` - Nonzero 16-digit hexadecimal span ID. Auto-generated if not provided.
     * `:input` - Input data for the span.
     * `:output` - Output data for the span.
     * `:metadata` - Arbitrary metadata as a map.
@@ -151,11 +155,11 @@ defmodule Langfuse do
       %{query: "test"}
 
   """
-  @spec span(Langfuse.Trace.t() | Langfuse.Span.t(), keyword()) :: Langfuse.Span.t()
+  @spec span(Langfuse.Span.parent(), keyword()) :: Langfuse.Span.t()
   defdelegate span(parent, opts), to: Langfuse.Span, as: :new
 
   @doc """
-  Creates a generation within a trace or parent span.
+  Creates a generation within a trace, span or generation.
 
   Generations are specialized observations for LLM API calls. They track
   model information, token usage, costs, and can be linked to prompts.
@@ -163,7 +167,7 @@ defmodule Langfuse do
   ## Options
 
     * `:name` - Name of the generation (required)
-    * `:id` - Custom generation ID. Auto-generated if not provided.
+    * `:id` - Nonzero 16-digit hexadecimal generation ID. Auto-generated if not provided.
     * `:model` - Model identifier (e.g., "gpt-4", "claude-3-opus").
     * `:model_parameters` - Model parameters as a map (temperature, etc.).
     * `:input` - Input messages or prompt sent to the model.
@@ -198,11 +202,11 @@ defmodule Langfuse do
       %{temperature: 0.7}
 
   """
-  @spec generation(Langfuse.Trace.t() | Langfuse.Span.t(), keyword()) :: Langfuse.Generation.t()
+  @spec generation(Langfuse.Generation.parent(), keyword()) :: Langfuse.Generation.t()
   defdelegate generation(parent, opts), to: Langfuse.Generation, as: :new
 
   @doc """
-  Creates an event within a trace or parent span.
+  Creates an event within a trace, span or generation.
 
   Events are point-in-time occurrences without duration. Use events
   to mark discrete happenings like user actions, errors, or milestones.
@@ -210,7 +214,7 @@ defmodule Langfuse do
   ## Options
 
     * `:name` - Name of the event (required)
-    * `:id` - Custom event ID. Auto-generated if not provided.
+    * `:id` - Nonzero 16-digit hexadecimal event ID. Auto-generated if not provided.
     * `:input` - Input data for the event.
     * `:output` - Output data for the event.
     * `:metadata` - Arbitrary metadata as a map.
@@ -227,7 +231,7 @@ defmodule Langfuse do
       "user-click"
 
   """
-  @spec event(Langfuse.Trace.t() | Langfuse.Span.t(), keyword()) :: Langfuse.Event.t()
+  @spec event(Langfuse.Event.parent(), keyword()) :: Langfuse.Event.t()
   defdelegate event(parent, opts), to: Langfuse.Event, as: :new
 
   @doc """
@@ -241,11 +245,12 @@ defmodule Langfuse do
     * `:name` - Score name (required). Examples: "accuracy", "relevance".
     * `:value` - Numeric value for numeric/boolean scores.
     * `:string_value` - String value for categorical scores.
-    * `:data_type` - Score type: `:numeric`, `:categorical`, or `:boolean`.
+    * `:timestamp` - Creation `DateTime` (defaults to now).
+    * `:data_type` - Score type: `:numeric`, `:categorical`, `:boolean`, `:text` or `:correction`.
       Auto-inferred if not provided.
     * `:comment` - Free-text comment or reasoning.
-    * `:id` - Custom score ID for idempotent updates.
-    * `:config_id` - Reference to a score configuration.
+    * `:id` - Custom score ID. Reuse both ID and timestamp for updates.
+    * `:config_id` - Score configuration reference. Not allowed for corrections.
 
   ## Examples
 
@@ -284,7 +289,7 @@ defmodule Langfuse do
   ## Options
 
     * `:output` - Output data to record.
-    * `:metadata` - Additional metadata to merge.
+    * `:metadata` - Replacement metadata map.
     * `:level` - Log level: `:debug`, `:default`, `:warning`, or `:error`.
     * `:status_message` - Status description.
     * `:usage` - Token usage map (generations only).
@@ -326,7 +331,9 @@ defmodule Langfuse do
   @doc """
   Flushes all pending events to Langfuse synchronously.
 
-  Blocks until all queued events are sent or the timeout is reached.
+  Returns `:ok` if all queued exports succeeded, or `{:error, reason}` for
+  failed exports (including automatic batches since the last flush) or a timeout.
+  A timeout does not cancel the in-flight export. Partial batches are not replayed.
   Useful before application shutdown or when you need to ensure events
   are persisted.
 
@@ -343,7 +350,7 @@ defmodule Langfuse do
       :ok
 
   """
-  @spec flush(keyword()) :: :ok | {:error, :timeout}
+  @spec flush(keyword()) :: :ok | {:error, term()}
   def flush(opts \\ []) do
     Ingestion.flush(opts)
   end
@@ -351,8 +358,9 @@ defmodule Langfuse do
   @doc """
   Shuts down the Langfuse SDK gracefully.
 
-  Flushes all pending events and stops the ingestion process. Call this
-  during application shutdown for clean termination.
+  Flushes pending events and stops the ingestion worker. Use `flush/1` instead
+  if you plan to keep tracing. The `:timeout` option limits how long the caller
+  waits (default: 30_000 ms). A timeout does not cancel the drain.
 
   ## Examples
 
@@ -360,10 +368,8 @@ defmodule Langfuse do
       :ok
 
   """
-  @spec shutdown() :: :ok
-  def shutdown do
-    Ingestion.shutdown()
-  end
+  @spec shutdown(keyword()) :: :ok | {:error, term()}
+  defdelegate shutdown(opts \\ []), to: Ingestion
 
   @doc """
   Checks if the connection to Langfuse is working.

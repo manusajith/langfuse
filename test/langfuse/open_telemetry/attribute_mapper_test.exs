@@ -1,9 +1,130 @@
 defmodule Langfuse.OpenTelemetry.AttributeMapperTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Langfuse.OpenTelemetry.AttributeMapper
 
+  property "the highest-priority alias wins regardless of key type or insertion order" do
+    aliases = [
+      session_id: [:"langfuse.session.id", :"session.id", :"gen_ai.conversation.id"],
+      prompt_name: [:"langfuse.observation.prompt.name", :"langfuse.prompt.name"],
+      input: [
+        :"langfuse.observation.input",
+        :"gen_ai.input.messages",
+        :"gen_ai.prompt",
+        :"input.value"
+      ]
+    ]
+
+    check all(
+            {field, names} <- member_of(aliases),
+            ranked = Enum.flat_map(names, &[Atom.to_string(&1), &1]),
+            keys <- list_of(member_of(ranked), min_length: 1, max_length: 16)
+          ) do
+      expected = Enum.find(ranked, &(&1 in keys))
+
+      for order <- [keys, Enum.reverse(keys)] do
+        attrs = Map.new(order, &{&1, "value:#{inspect(&1)}"})
+        assert AttributeMapper.map_attributes(attrs, [])[field] == attrs[expected]
+      end
+    end
+  end
+
   describe "map_attributes/1" do
+    test "prefers explicit session, request model, modern messages and token counts" do
+      attrs = %{
+        "session.id" => "s",
+        "gen_ai.conversation.id" => "fallback",
+        "gen_ai.response.model" => "response",
+        "gen_ai.request.model" => "request",
+        "gen_ai.input.messages" => %{"modern" => true},
+        "gen_ai.prompt" => %{"old" => true},
+        "gen_ai.completion_json" => "old",
+        "gen_ai.output.messages" => "modern",
+        "gen_ai.usage.input_tokens" => 2,
+        "gen_ai.usage.prompt_tokens" => 1
+      }
+
+      for input <- [attrs, Map.merge(attrs, Map.new(1..50, &{"extra.#{&1}", &1}))] do
+        assert AttributeMapper.map_attributes(input) == %{
+                 session_id: "s",
+                 model: "request",
+                 input: %{"modern" => true},
+                 output: "modern",
+                 usage: %{input: 2}
+               }
+      end
+    end
+
+    test "prompt aliases yield to explicit observation keys" do
+      aliases = %{"langfuse.prompt.name" => "alias", "langfuse.prompt.version" => 1}
+      assert AttributeMapper.map_attributes(aliases) == %{prompt_name: "alias", prompt_version: 1}
+
+      explicit = %{
+        "langfuse.observation.prompt.name" => "explicit",
+        "langfuse.observation.prompt.version" => 2
+      }
+
+      assert AttributeMapper.map_attributes(Map.merge(aliases, explicit)) == %{
+               prompt_name: "explicit",
+               prompt_version: 2
+             }
+    end
+
+    test "trims and filters comma-separated and list tags" do
+      for tags <- [" a, , b ,", [" a", " ", "b "]] do
+        assert AttributeMapper.map_attributes(%{"langfuse.trace.tags" => tags}) == %{
+                 tags: ["a", "b"]
+               }
+      end
+
+      assert AttributeMapper.map_attributes(%{"langfuse.trace.tags" => ""}) == %{tags: []}
+    end
+
+    test "retains supported experiment fields as raw extra attributes" do
+      attrs =
+        Map.new(
+          ~w(id name dataset.id description metadata.team item.id item.root_observation_id item.version item.expected_output item.metadata.rank),
+          fn key -> {"langfuse.experiment." <> key, key} end
+        )
+
+      assert AttributeMapper.map_attributes(
+               Map.put(attrs, "langfuse.experiment.unknown", "secret")
+             ) == %{extra_attributes: attrs}
+    end
+
+    test "maps modern GenAI messages and conversation with explicit Langfuse values first" do
+      attrs = %{
+        "gen_ai.input.messages" => ~s([{"role":"user"}]),
+        "gen_ai.output.messages" => ~s([{"role":"assistant"}]),
+        "gen_ai.conversation.id" => "conversation",
+        "langfuse.user.id" => "explicit",
+        "user.id" => "fallback",
+        "langfuse.observation.model.name" => "explicit-model",
+        "model" => "fallback-model"
+      }
+
+      mapped = AttributeMapper.map_attributes(attrs)
+      assert mapped.session_id == "conversation"
+      assert mapped.input == [%{"role" => "user"}]
+      assert mapped.output == [%{"role" => "assistant"}]
+      assert mapped.user_id == "explicit"
+      assert mapped.model == "explicit-model"
+    end
+
+    test "explicit JSON payloads replace inferred maps without duplicate JSON keys" do
+      attrs = %{
+        "gen_ai.usage.input_tokens" => 7,
+        "langfuse.observation.usage_details" => ~s({"input":12}),
+        "gen_ai.prompt" => ~s({"fallback":true}),
+        "langfuse.observation.input" => ~s({"request":"ok"})
+      }
+
+      mapped = AttributeMapper.map_attributes(attrs)
+      assert mapped.usage == %{"input" => 12}
+      assert mapped.input == %{"request" => "ok"}
+    end
+
     test "maps gen_ai.request.model to model" do
       attrs = %{"gen_ai.request.model" => "gpt-4"}
       assert AttributeMapper.map_attributes(attrs) == %{model: "gpt-4"}

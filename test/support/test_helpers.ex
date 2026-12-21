@@ -30,8 +30,8 @@ defmodule Langfuse.Test.Helpers do
           Langfuse.end_observation(span)
         end)
 
-        assert length(events) == 3
-        assert Enum.any?(events, &(&1.type == "trace-create"))
+        assert length(events) == 1
+        assert Enum.any?(events, &(&1.type == "otlp"))
       end
 
   """
@@ -85,7 +85,7 @@ defmodule Langfuse.Test.Helpers do
   and returns both the function's result and the list of captured events.
 
   Events are captured in order of creation. Each event is a map with
-  `:type`, `:timestamp`, `:id`, and `:body` keys.
+  `:type` and `:body` keys.
 
   ## Examples
 
@@ -97,10 +97,10 @@ defmodule Langfuse.Test.Helpers do
       end)
 
       assert result == :done
-      assert length(events) == 3
+      assert length(events) == 1
 
-      trace_event = Enum.find(events, &(&1.type == "trace-create"))
-      assert trace_event.body.name == "my-trace"
+      trace_event = Enum.find(events, &(&1.type == "otlp"))
+      assert trace_event.body.name == "my-span"
 
   """
   @spec capture_events((-> result)) :: {result, [map()]} when result: term()
@@ -207,8 +207,8 @@ defmodule Langfuse.Test.Helpers do
 
       {_result, events} = capture_events(fn -> ... end)
 
-      Langfuse.Test.Helpers.assert_event(events, type: "trace-create")
-      Langfuse.Test.Helpers.assert_event(events, type: "span-create", body: %{name: "my-span"})
+      Langfuse.Test.Helpers.assert_event(events, type: "otlp")
+      Langfuse.Test.Helpers.assert_event(events, type: "otlp", body: %{name: "my-span"})
 
   """
   @spec assert_event([map()], keyword()) :: map() | no_return()
@@ -237,6 +237,13 @@ defmodule Langfuse.Test.Helpers do
   end
 
   defp generate_id do
-    Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
+    Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+  end
+
+  def attr(span, key) do
+    case Enum.find(span.attributes, &(&1.key == key)) do
+      nil -> nil
+      %{value: value} -> value |> Map.values() |> hd()
+    end
   end
 end

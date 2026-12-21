@@ -38,7 +38,15 @@ defmodule Langfuse.Telemetry do
       * Measurements: `%{batch_size: integer}`
       * Metadata: `%{reason: term}`
 
+    * `[:langfuse, :ingestion, :drop]` - Event dropped
+      * Measurements: `%{count: 1}`
+      * Metadata: `%{reason: atom}`
+
   ## Prompt Events
+
+    * `[:langfuse, :prompt, :cache, :hit]` and `[:langfuse, :prompt, :cache, :miss]`
+      * Measurements: `%{count: 1}`
+      * Metadata: `%{name: String.t, version: integer | nil, label: String.t | nil}`
 
     * `[:langfuse, :prompt, :fetch, :start]` - Prompt fetch initiated
       * Measurements: `%{system_time: integer}`
@@ -46,7 +54,7 @@ defmodule Langfuse.Telemetry do
 
     * `[:langfuse, :prompt, :fetch, :stop]` - Prompt fetch completed
       * Measurements: `%{duration: integer}`
-      * Metadata: `%{name: String.t, result: :ok | :error | :cache_hit}`
+      * Metadata: `%{name: String.t, result: :ok | :error}`
 
   ## Attaching Handlers
 
@@ -89,6 +97,9 @@ defmodule Langfuse.Telemetry do
       [:langfuse, :ingestion, :flush, :start],
       [:langfuse, :ingestion, :flush, :stop],
       [:langfuse, :ingestion, :flush, :error],
+      [:langfuse, :ingestion, :drop],
+      [:langfuse, :prompt, :cache, :hit],
+      [:langfuse, :prompt, :cache, :miss],
       [:langfuse, :prompt, :fetch, :start],
       [:langfuse, :prompt, :fetch, :stop]
     ]

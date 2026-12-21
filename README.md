@@ -3,537 +3,170 @@
 [![Hex.pm](https://img.shields.io/hexpm/v/langfuse.svg)](https://hex.pm/packages/langfuse)
 [![Docs](https://img.shields.io/badge/hex-docs-blue.svg)](https://hexdocs.pm/langfuse)
 
-Community Elixir SDK for [Langfuse](https://langfuse.com) - Open source LLM observability, tracing, and prompt management.
+Langfuse is a community Elixir client for [Langfuse](https://langfuse.com).
+Use it to see what went into a model call, what came back, and how long each
+step took. This SDK is not affiliated with Langfuse GmbH.
 
-> **Note**: This is an unofficial community-maintained SDK, not affiliated with or endorsed by Langfuse GmbH.
+Version 0.3 targets Langfuse Cloud and self-hosted v4. If you're on 0.2,
+read the [migration guide](docs/upgrading-to-0.3.md) before upgrading.
 
-## Features
+## Send your first trace
 
-- **Tracing** - Create traces, spans, generations, and events for LLM observability
-- **Scoring** - Attach numeric, categorical, and boolean scores to traces and observations
-- **Sessions** - Group related traces into conversations
-- **Prompts** - Fetch, cache, and compile version-controlled prompts
-- **Client API** - Full REST API access for datasets, models, and management
-- **OpenTelemetry** - Optional integration for distributed tracing
-- **Instrumentation** - Macros for automatic function tracing
-- **Data Masking** - Redact sensitive data before sending to Langfuse
-- **Async Batching** - Non-blocking event ingestion with configurable batching
+Add `{:langfuse, "~> 0.3.0"}` to `deps/0` in `mix.exs` and run `mix deps.get`.
+Set `LANGFUSE_PROJECT_ID` and `LANGFUSE_SECRET_KEY` in your environment.
+If your project uses a public key instead of a project ID, set
+`LANGFUSE_PUBLIC_KEY` and leave `LANGFUSE_PROJECT_ID` unset.
 
-## Installation
+The default host is `https://cloud.langfuse.com`. Set `LANGFUSE_HOST` to
+your instance URL if you use a different region or host Langfuse yourself.
 
-Add `langfuse` to your list of dependencies in `mix.exs`:
+Use one project per running application. Call `Langfuse.flush()` before changing
+hosts or credentials. The SDK keeps prompt caches separate and drops queued
+events for the old destination with `:destination_changed` rather than sending
+them to the new one.
+
+Start `iex -S mix` and try this with a sample question and answer:
 
 ```elixir
-def deps do
-  [
-    {:langfuse, "~> 0.1.0"}
-  ]
+true = Langfuse.auth_check()
+
+question = "What is the capital of Japan?"
+answer = "Tokyo"
+trace = Langfuse.trace(name: "geography", session_id: "quiz-1")
+span = Langfuse.span(trace, name: "answer-question", input: question)
+
+generation =
+  span
+  |> Langfuse.generation(name: "answer", model: "gpt-4", input: question)
+  |> Langfuse.update(output: answer, usage: %{input: 7, output: 1})
+  |> Langfuse.end_observation()
+
+span |> Langfuse.update(output: answer) |> Langfuse.end_observation()
+Langfuse.score(generation, name: "correct", data_type: :boolean, value: true)
+:ok = Langfuse.flush()
+```
+
+Look for `geography` in Langfuse. You should see `answer` nested under
+`answer-question`. The example records a response you supply. It doesn't
+call a model. In your app, start the generation before the call and pass
+the actual response and token counts to `update/2`.
+
+`trace/1` only creates local context. Ending a span or generation queues it
+for export. For a single point in time, use `Langfuse.event/2` instead.
+Events go straight into the queue.
+
+## Trace a function
+
+Use `@observe` when you want the SDK to time a function and finish the span
+for you. Calls to other observed functions in the same process appear as
+children. This example records the result but keeps the raw text out of the trace.
+
+```elixir
+defmodule Quiz do
+  use Langfuse.Instrumentation
+
+  @observe name: "check-answer", capture_input: false
+  def correct?(answer), do: String.trim(answer) == "Tokyo"
 end
 ```
 
-For OpenTelemetry integration, add the optional dependencies:
+By default `@observe` captures arguments and return values, including tuples
+as JSON arrays. Use `capture_output: false` to omit the result. Keep secrets
+out of names, IDs and error messages. To redact sensitive fields in maps,
+set `config :langfuse, masking: [enabled: true]` in `config/runtime.exs`.
+See [Masking](https://hexdocs.pm/langfuse/Langfuse.Masking.html) for custom rules.
+
+## Use a saved prompt
+
+For a text prompt named `quiz` with a `{{country}}` variable:
 
 ```elixir
-def deps do
-  [
-    {:langfuse, "~> 0.1.0"},
-    {:opentelemetry_api, "~> 1.4"},
-    {:opentelemetry, "~> 1.5"}
-  ]
-end
+alias Langfuse.Prompt
+
+{:ok, prompt} = Prompt.get("quiz", label: "production")
+question = Prompt.compile(prompt, %{country: "Japan"})
 ```
 
-## Configuration
+Pass `input: question`, `prompt_name: prompt.name` and
+`prompt_version: prompt.version` to `Langfuse.generation/2` to link the
+call to the exact version you used. You can also pin `version: 2` instead
+of a label, or supply `fallback: "What is the capital of {{country}}?"`
+if the fetch fails. `Prompt.invalidate("quiz")` clears all cached versions
+of that prompt.
 
-Configure Langfuse in your `config/config.exs`:
+## Read data back
+
+`Langfuse.Client` makes synchronous API calls. Once Langfuse has indexed
+the example above, you can fetch the trace or just the model calls:
+
+```elixir
+alias Langfuse.Client
+
+{:ok, summary} = Client.get_trace(trace.id)
+{:ok, page} = Client.list_observations(trace_id: trace.id, type: "GENERATION", fields: [:core, :io])
+```
+
+For datasets, experiments, model pricing, scores and prompt versions, see the
+[Client reference](https://hexdocs.pm/langfuse/Langfuse.Client.html).
+For endpoints without a wrapper, `Client.get/2`, `post/2`, `patch/2` and
+`delete/1` take a path starting with `/api/public/`.
+
+## Batching and shutdown
+
+In a long-running app you rarely need `flush/1`. The worker exports up to
+100 events at a time and flushes every five seconds. When the queue reaches
+2,048 events, it drops new arrivals and emits `[:langfuse, :ingestion, :drop]`.
+Watch that event if you're tuning the queue in `config/runtime.exs`.
 
 ```elixir
 config :langfuse,
-  public_key: "pk-...",
-  secret_key: "sk-...",
-  host: "https://cloud.langfuse.com"
+  environment: "production",
+  batch_size: 100,
+  flush_interval: 5_000,
+  max_queue_size: 2_048
 ```
 
-Or use environment variables:
-
-```bash
-export LANGFUSE_PUBLIC_KEY="pk-..."
-export LANGFUSE_SECRET_KEY="sk-..."
-export LANGFUSE_HOST="https://cloud.langfuse.com"
-```
-
-### Configuration Options
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `public_key` | string | - | Langfuse public key (or `LANGFUSE_PUBLIC_KEY`) |
-| `secret_key` | string | - | Langfuse secret key (or `LANGFUSE_SECRET_KEY`) |
-| `host` | string | `https://cloud.langfuse.com` | Langfuse API host |
-| `environment` | string | `nil` | Environment tag (e.g., "production", "staging") |
-| `enabled` | boolean | `true` | Enable/disable SDK |
-| `flush_interval` | integer | `5000` | Batch flush interval in ms |
-| `batch_size` | integer | `100` | Maximum events per batch |
-| `max_retries` | integer | `3` | HTTP retry attempts |
-| `debug` | boolean | `false` | Enable debug logging |
-| `mask_fn` | function | `nil` | Custom function for masking sensitive data |
-
-## Quick Start
-
-### Tracing
-
-```elixir
-trace = Langfuse.trace(
-  name: "chat-request",
-  user_id: "user-123",
-  metadata: %{source: "api"},
-  version: "1.0.0",
-  release: "2025-01-15"
-)
-
-span = Langfuse.span(trace,
-  name: "document-retrieval",
-  type: :retriever,
-  input: %{query: "test"}
-)
-span = Langfuse.update(span, output: retrieved_docs)
-span = Langfuse.end_observation(span)
-
-generation = Langfuse.generation(trace,
-  name: "chat-completion",
-  model: "gpt-4",
-  input: [%{role: "user", content: "Hello"}],
-  model_parameters: %{temperature: 0.7}
-)
-
-generation = Langfuse.update(generation,
-  output: %{role: "assistant", content: "Hi there!"},
-  usage: %{input: 10, output: 5, total: 15}
-)
-generation = Langfuse.end_observation(generation)
-
-Langfuse.score(trace, name: "quality", value: 0.9)
-```
-
-### Span Types
-
-Spans support semantic types for better organization in the Langfuse UI:
-
-```elixir
-Langfuse.span(trace, name: "agent-loop", type: :agent)
-Langfuse.span(trace, name: "tool-call", type: :tool)
-Langfuse.span(trace, name: "rag-chain", type: :chain)
-Langfuse.span(trace, name: "doc-search", type: :retriever)
-Langfuse.span(trace, name: "embed-text", type: :embedding)
-Langfuse.span(trace, name: "generic-step", type: :default)
-```
-
-### Sessions
-
-Group related traces into sessions:
-
-```elixir
-session_id = Langfuse.Session.new_id()
-
-trace1 = Langfuse.trace(name: "turn-1", session_id: session_id)
-trace2 = Langfuse.trace(name: "turn-2", session_id: session_id)
-
-Langfuse.Session.score(session_id, name: "satisfaction", value: 4.5)
-```
-
-### Prompts
-
-Fetch and use prompts from Langfuse:
-
-```elixir
-{:ok, prompt} = Langfuse.Prompt.get("my-prompt")
-{:ok, prompt} = Langfuse.Prompt.get("my-prompt", version: 2)
-{:ok, prompt} = Langfuse.Prompt.get("my-prompt", label: "production")
-
-compiled = Langfuse.Prompt.compile(prompt, %{name: "Alice", topic: "weather"})
-
-generation = Langfuse.generation(trace,
-  name: "chat",
-  prompt_name: prompt.name,
-  prompt_version: prompt.version,
-  input: compiled
-)
-```
-
-Prompts are cached by default. To invalidate:
-
-```elixir
-Langfuse.Prompt.invalidate("my-prompt")
-Langfuse.Prompt.invalidate("my-prompt", version: 2)
-Langfuse.Prompt.invalidate_all()
-```
-
-Use fallback prompts when fetch fails:
-
-```elixir
-fallback = %Langfuse.Prompt{
-  name: "my-prompt",
-  prompt: "Default template: {{name}}",
-  type: :text
-}
-
-{:ok, prompt} = Langfuse.Prompt.get("my-prompt", fallback: fallback)
-```
-
-### Scores
-
-Score traces, observations, or sessions:
-
-```elixir
-Langfuse.score(trace, name: "quality", value: 0.85)
-
-Langfuse.score(trace,
-  name: "sentiment",
-  string_value: "positive",
-  data_type: :categorical
-)
-
-Langfuse.score(trace,
-  name: "hallucination",
-  value: false,
-  data_type: :boolean
-)
-
-Langfuse.score(trace,
-  name: "feedback",
-  value: 5,
-  comment: "Excellent response",
-  metadata: %{reviewer: "human"}
-)
-```
-
-## API Coverage
-
-This SDK covers the core Langfuse API. See the [Langfuse API Reference](https://api.reference.langfuse.com) for full documentation.
-
-### Tracing (via SDK)
-
-| Feature | Function | Status |
-|---------|----------|--------|
-| Create trace | `Langfuse.trace/1` | Supported |
-| Create span | `Langfuse.span/2` | Supported |
-| Create generation | `Langfuse.generation/2` | Supported |
-| Create event | `Langfuse.event/2` | Supported |
-| Create score | `Langfuse.score/2` | Supported |
-| Update observation | `Langfuse.update/2` | Supported |
-| End observation | `Langfuse.end_observation/1` | Supported |
-| Batch ingestion | `Langfuse.Ingestion` | Supported |
-
-### Prompts
-
-| Operation | Function | Status |
-|-----------|----------|--------|
-| Get prompt | `Client.get_prompt/2` | Supported |
-| List prompts | `Client.list_prompts/1` | Supported |
-| Create prompt | `Client.create_prompt/1` | Supported |
-| Update labels | `Client.update_prompt_labels/3` | Supported |
-
-### Datasets
-
-| Operation | Function | Status |
-|-----------|----------|--------|
-| Create dataset | `Client.create_dataset/1` | Supported |
-| Get dataset | `Client.get_dataset/1` | Supported |
-| List datasets | `Client.list_datasets/1` | Supported |
-| Delete dataset | `Client.delete_dataset/1` | Supported |
-
-### Dataset Items
-
-| Operation | Function | Status |
-|-----------|----------|--------|
-| Create item | `Client.create_dataset_item/1` | Supported |
-| Get item | `Client.get_dataset_item/1` | Supported |
-| Update item | `Client.update_dataset_item/2` | Supported |
-| List items | `Client.list_dataset_items/1` | Supported |
-| Delete item | `Client.delete_dataset_item/1` | Supported |
-
-### Dataset Runs
-
-| Operation | Function | Status |
-|-----------|----------|--------|
-| Create run | `Client.create_dataset_run/1` | Supported |
-| Get run | `Client.get_dataset_run/2` | Supported |
-| List runs | `Client.list_dataset_runs/2` | Supported |
-| Delete run | `Client.delete_dataset_run/2` | Supported |
-| Create run item | `Client.create_dataset_run_item/1` | Supported |
-| List run items | `Client.list_dataset_run_items/1` | Supported |
-
-### Traces & Sessions
-
-| Operation | Function | Status |
-|-----------|----------|--------|
-| Get trace | `Client.get_trace/1` | Supported |
-| List traces | `Client.list_traces/1` | Supported |
-| Get session | `Client.get_session/1` | Supported |
-| List sessions | `Client.list_sessions/1` | Supported |
-
-### Observations
-
-| Operation | Function | Status |
-|-----------|----------|--------|
-| Get observation | `Client.get_observation/1` | Supported |
-| List observations | `Client.list_observations/1` | Supported |
-
-### Scores
-
-| Operation | Function | Status |
-|-----------|----------|--------|
-| Create score | `Langfuse.score/2` | Supported |
-| Get score | `Client.get_score/1` | Supported |
-| List scores | `Client.list_scores/1` | Supported |
-| Delete score | `Client.delete_score/1` | Supported |
-
-### Score Configs
-
-| Operation | Function | Status |
-|-----------|----------|--------|
-| Create config | `Client.create_score_config/1` | Supported |
-| Get config | `Client.get_score_config/1` | Supported |
-| List configs | `Client.list_score_configs/1` | Supported |
-
-### Models
-
-| Operation | Function | Status |
-|-----------|----------|--------|
-| Create model | `Client.create_model/1` | Supported |
-| Get model | `Client.get_model/1` | Supported |
-| List models | `Client.list_models/1` | Supported |
-| Delete model | `Client.delete_model/1` | Supported |
-
-### Health & Auth
-
-| Operation | Function | Status |
-|-----------|----------|--------|
-| Auth check | `Langfuse.auth_check/0` | Supported |
-| Health check | `Client.get("/api/public/health")` | Via raw API |
-
-### Not Yet Implemented
-
-The following Langfuse API features are not yet implemented but can be accessed via `Client.get/2`, `Client.post/2`, `Client.patch/2`, and `Client.delete/1`:
-
-- Annotation Queues
-- Comments
-- Media (file uploads)
-- Metrics
-- Projects management
-- Organizations management
-- SCIM provisioning
-
-## Client API Examples
-
-```elixir
-{:ok, _} = Langfuse.auth_check()
-
-{:ok, dataset} = Langfuse.Client.create_dataset(name: "eval-set")
-{:ok, datasets} = Langfuse.Client.list_datasets()
-
-{:ok, item} = Langfuse.Client.create_dataset_item(
-  dataset_name: "eval-set",
-  input: %{query: "test"},
-  expected_output: %{answer: "response"}
-)
-{:ok, _} = Langfuse.Client.update_dataset_item(item["id"], status: "ARCHIVED")
-
-{:ok, run} = Langfuse.Client.create_dataset_run(
-  dataset_name: "eval-set",
-  name: "experiment-1"
-)
-
-{:ok, model} = Langfuse.Client.create_model(
-  model_name: "gpt-4-turbo",
-  match_pattern: "(?i)^(gpt-4-turbo)$",
-  input_price: 0.01,
-  output_price: 0.03,
-  unit: "TOKENS"
-)
-{:ok, models} = Langfuse.Client.list_models()
-
-{:ok, observations} = Langfuse.Client.list_observations(trace_id: trace.id)
-{:ok, observation} = Langfuse.Client.get_observation(observation_id)
-
-{:ok, prompt} = Langfuse.Client.get_prompt("my-prompt", version: 1)
-
-{:ok, config} = Langfuse.Client.create_score_config(
-  name: "quality",
-  data_type: "NUMERIC",
-  min_value: 0,
-  max_value: 1
-)
-```
-
-## Instrumentation
-
-Use macros for automatic function tracing:
-
-```elixir
-defmodule MyApp.Agent do
-  use Langfuse.Instrumentation
-
-  @trace name: "agent-run"
-  def run(input) do
-    process(input)
-  end
-
-  @span name: "process-step", type: :chain
-  def process(input) do
-    call_llm(input)
-  end
-
-  @generation name: "llm-call", model: "gpt-4"
-  def call_llm(input) do
-    # LLM call here
-  end
-end
-```
-
-## OpenTelemetry Integration
-
-For applications using OpenTelemetry, Langfuse can receive spans via a custom span processor:
+Use one project per running SDK instance. Don't switch projects while events
+are queued or prompts are cached. See [Config](https://hexdocs.pm/langfuse/Langfuse.Config.html)
+for TLS and retry options, and [Telemetry](https://hexdocs.pm/langfuse/Langfuse.Telemetry.html)
+for events and measurements.
+
+At the end of a script, call `Langfuse.flush(timeout: 10_000)` and check
+for `:ok` or `{:error, reason}`. This waits for export, not indexing.
+The application also drains the queue on shutdown. `Langfuse.shutdown/1`
+stops the worker, so don't call it between requests.
+
+## If you already use OpenTelemetry
+
+Native tracing needs no OpenTelemetry dependencies. To forward existing
+spans, add `{:opentelemetry_api, "~> 1.4"}` and `{:opentelemetry, "~> 1.5"}`
+to your dependencies. Configure the processor in `config/runtime.exs` before OpenTelemetry starts:
 
 ```elixir
 config :opentelemetry,
-  span_processor: {Langfuse.OpenTelemetry.SpanProcessor, []}
+  processors: [Langfuse.OpenTelemetry.Setup.processor_config()]
 ```
 
-Or configure programmatically:
+The processor respects sampling and applies SDK masking. If you already have
+processors, append this one to the list. Exclude the SDK's own HTTP requests
+if your application instruments the HTTP client. The alternative
+[direct exporter](https://hexdocs.pm/langfuse/Langfuse.OpenTelemetry.Setup.html)
+bypasses SDK masking. Use only one export path per span.
 
-```elixir
-Langfuse.OpenTelemetry.Setup.configure()
-```
+## Run the tests
 
-Map OpenTelemetry attributes to Langfuse fields:
+Run `devenv test` to install locked dependencies, check formatting, run Credo,
+build the docs and run the local suite. For day-to-day work, enter `devenv shell`,
+run `setup` once, then use `mix test`.
 
-```elixir
-:otel_tracer.with_span "llm-call", %{attributes: %{
-  "langfuse.type" => "generation",
-  "langfuse.model" => "gpt-4",
-  "langfuse.input" => Jason.encode!(messages),
-  "langfuse.output" => Jason.encode!(response)
-}} do
-  # Your code here
-end
-```
+The live tests write records and leave them
+in the project. Use a disposable v4 project on a loopback `LANGFUSE_HOST`,
+set its credentials as above, then run `test-live` in the shell or use Mix directly:
 
-See `Langfuse.OpenTelemetry` for full documentation.
-
-## Data Masking
-
-Redact sensitive data before sending to Langfuse:
-
-```elixir
-config :langfuse,
-  mask_fn: &MyApp.Masking.mask/1
-```
-
-```elixir
-defmodule MyApp.Masking do
-  def mask(data) do
-    Langfuse.Masking.mask(data,
-      patterns: [
-        ~r/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/,
-        ~r/\b\d{3}-\d{2}-\d{4}\b/
-      ],
-      replacement: "[REDACTED]"
-    )
-  end
-end
-```
-
-Or use the built-in masking:
-
-```elixir
-config :langfuse,
-  mask_fn: {Langfuse.Masking, :mask, [[
-    patterns: [~r/secret_\w+/i],
-    keys: ["password", "api_key", "token"]
-  ]]}
-```
-
-## Telemetry
-
-The SDK emits telemetry events for observability:
-
-| Event | Measurements | Metadata |
-|-------|--------------|----------|
-| `[:langfuse, :ingestion, :flush, :start\|:stop\|:exception]` | `duration` | `batch_size` |
-| `[:langfuse, :http, :request, :start\|:stop\|:exception]` | `duration` | `method`, `path`, `status` |
-| `[:langfuse, :prompt, :fetch, :start\|:stop\|:exception]` | `duration` | `name`, `version` |
-| `[:langfuse, :prompt, :cache, :hit\|:miss]` | - | `name`, `version` |
-
-```elixir
-:telemetry.attach(
-  "langfuse-logger",
-  [:langfuse, :http, :request, :stop],
-  fn _event, measurements, metadata, _config ->
-    duration_ms = System.convert_time_unit(measurements.duration, :native, :millisecond)
-    Logger.info("Langfuse HTTP #{metadata.method} #{metadata.path}: #{duration_ms}ms")
-  end,
-  nil
-)
-
-Langfuse.Telemetry.attach_default_logger()
-```
-
-## Testing
-
-The SDK provides helpers for testing applications that use Langfuse:
-
-```elixir
-config :langfuse, enabled: false
-```
-
-```elixir
-defmodule MyApp.TracingTest do
-  use ExUnit.Case
-  import Langfuse.Testing
-
-  setup do
-    start_supervised!({Langfuse.Testing.EventCapture, []})
-    :ok
-  end
-
-  test "traces are created" do
-    MyApp.Agent.run("test input")
-
-    assert_traced("agent-run")
-    assert_generation_created("llm-call", model: "gpt-4")
-  end
-end
-```
-
-For mocking HTTP calls:
-
-```elixir
-Mox.defmock(Langfuse.HTTPMock, for: Langfuse.HTTPBehaviour)
-
-config :langfuse, http_client: Langfuse.HTTPMock
-```
-
-## Graceful Shutdown
-
-The SDK automatically flushes pending events on application shutdown. For explicit control:
-
-```elixir
-Langfuse.flush()
-
-Langfuse.flush(timeout: 10_000)
-
-Langfuse.shutdown()
-```
-
-## Runtime Configuration
-
-Reload configuration at runtime (useful for feature flags):
-
-```elixir
-Application.put_env(:langfuse, :enabled, false)
-Langfuse.Config.reload()
+```sh
+mix test test/langfuse/v4_integration_test.exs --include langfuse_live
 ```
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+[MIT](LICENSE)

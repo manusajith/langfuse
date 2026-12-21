@@ -8,12 +8,13 @@ defmodule Langfuse.HTTP do
 
   ## Authentication
 
-  Requests are authenticated using HTTP Basic Auth with the configured
-  public key and secret key.
+  Requests are authenticated using a Bearer token with a project ID, or
+  HTTP Basic Auth with the public key and secret key.
 
   ## Retries
 
-  Failed requests are automatically retried with exponential backoff.
+  Failed reads and transient OTLP exports are retried with exponential backoff.
+  Scores and other mutations are not retried.
   The base delay starts at 1 second and doubles with each attempt,
   capped at 30 seconds. Random jitter is added to prevent thundering herd.
 
@@ -27,11 +28,13 @@ defmodule Langfuse.HTTP do
 
   @behaviour Langfuse.HTTPBehaviour
 
+  require Logger
   alias Langfuse.Config
 
-  @ingestion_path "/api/public/ingestion"
+  @ingestion_path "/api/public/otel/v1/traces"
   @prompts_path "/api/public/v2/prompts"
-  @health_path "/api/public/health"
+  @scores_path "/api/public/scores"
+  @projects_path "/api/public/projects"
 
   @typedoc "HTTP response result."
   @type response :: {:ok, map()} | {:error, term()}
@@ -44,24 +47,112 @@ defmodule Langfuse.HTTP do
   @impl true
   @spec ingest(list(map())) :: response()
   def ingest(events) when is_list(events) do
-    payload = %{
-      batch: events,
-      metadata: %{
-        sdk_name: "langfuse-elixir",
-        sdk_version: sdk_version(),
-        public_key: Config.get(:public_key)
-      }
-    }
+    config = Config.get()
+    destination = Config.destination(config)
+    batches = Enum.group_by(events, &classify(&1, destination))
+    spans = Map.get(batches, "otlp", [])
+    scores = Map.get(batches, "score-create", [])
 
-    post(@ingestion_path, payload)
-  end
+    rejected =
+      for reason <- [:invalid_event, :destination_changed],
+          Map.has_key?(batches, reason),
+          do: reason
 
-  defp sdk_version do
-    case :application.get_key(:langfuse, :vsn) do
-      {:ok, version} -> to_string(version)
-      :undefined -> "unknown"
+    span_result = export_spans(spans, config)
+    score_results = scores |> Enum.chunk_every(100) |> Enum.map(&export_scores(&1, config))
+    errors = for {:error, reason} <- [span_result | score_results], do: reason
+
+    case rejected ++ errors do
+      [] -> {:ok, %{}}
+      [reason] -> {:error, reason}
+      reasons -> {:error, {:ingestion_errors, reasons}}
     end
   end
+
+  defp classify(%{destination: id}, current) when id != current, do: :destination_changed
+
+  defp classify(%{type: type, body: body}, _)
+       when type in ["score-create", "otlp"] and is_map(body), do: type
+
+  defp classify(_, _), do: :invalid_event
+
+  defp export_spans([], _config), do: :ok
+
+  defp export_spans(events, config) do
+    groups = Enum.group_by(events, &Map.get(&1, :scope, "langfuse-sdk-elixir"), & &1.body)
+    scopes = for {name, spans} <- groups, do: %{scope: %{name: name}, spans: spans}
+    payload = %{resourceSpans: [%{scopeSpans: scopes}]}
+
+    with {:ok, response} <-
+           send_request(:post, @ingestion_path, [json: payload, retry: &retry_otlp?/2], config) do
+      case decode(response) do
+        %{"partialSuccess" => partial} when is_map(partial) -> partial_result(partial)
+        %{"partialSuccess" => _} -> {:error, {:unexpected_response, :partial_success}}
+        %{} -> :ok
+        other -> {:error, {:unexpected_response, other}}
+      end
+    end
+  end
+
+  defp partial_result(partial) do
+    case {count(partial["rejectedSpans"]), partial["errorMessage"]} do
+      {0, message} when message in [nil, ""] ->
+        :ok
+
+      {0, message} when is_binary(message) ->
+        Logger.warning("[Langfuse] OTLP warning: all spans accepted with a collector warning")
+        :ok
+
+      {n, message} when is_integer(n) and message in [nil, ""] ->
+        {:error, {:rejected_spans, n}}
+
+      {n, message} when is_integer(n) and is_binary(message) ->
+        {:error, {:rejected_spans, n, message}}
+
+      _ ->
+        {:error, {:unexpected_response, partial}}
+    end
+  end
+
+  defp count(nil), do: 0
+  defp count(n) when is_integer(n) and n >= 0, do: n
+
+  defp count(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {n, ""} when n >= 0 -> n
+      _ -> :invalid
+    end
+  end
+
+  defp count(_), do: :invalid
+
+  defp export_scores(events, config) do
+    with {:ok, response} <-
+           send_request(:post, @scores_path, [json: Enum.map(events, & &1.body)], config) do
+      case decode(response) do
+        %{"rejected" => n} = body when is_integer(n) and n > 0 ->
+          {:error, {:rejected_scores, body}}
+
+        %{"rejected" => 0} ->
+          :ok
+
+        %{"message" => "Accepted"} ->
+          :ok
+
+        other ->
+          {:error, {:unexpected_response, other}}
+      end
+    end
+  end
+
+  defp decode(body) when is_binary(body) do
+    case Jason.decode(body) do
+      {:ok, decoded} -> decoded
+      _ -> body
+    end
+  end
+
+  defp decode(body), do: body
 
   @doc """
   Checks if the connection to Langfuse is working.
@@ -74,7 +165,7 @@ defmodule Langfuse.HTTP do
   @impl true
   @spec auth_check() :: boolean()
   def auth_check do
-    case get(@health_path) do
+    case get(@projects_path) do
       {:ok, _} -> true
       {:error, _} -> false
     end
@@ -94,14 +185,18 @@ defmodule Langfuse.HTTP do
   """
   @impl true
   @spec get_prompt(String.t(), keyword()) :: response()
-  def get_prompt(name, opts \\ []) do
+  def get_prompt(name, opts \\ []), do: get_prompt(name, opts, Config.get())
+
+  @doc false
+  def get_prompt(name, opts, config) do
     params =
       []
       |> maybe_add(:version, opts[:version])
       |> maybe_add(:label, opts[:label])
       |> maybe_add(:resolve, opts[:resolve])
 
-    get("#{@prompts_path}/#{URI.encode(name, &URI.char_unreserved?/1)}", params)
+    path = "#{@prompts_path}/#{URI.encode(name, &URI.char_unreserved?/1)}"
+    send_request(:get, path, [params: params], config)
   end
 
   @doc """
@@ -112,13 +207,7 @@ defmodule Langfuse.HTTP do
   @impl true
   @spec get(String.t(), keyword()) :: response()
   def get(path, params \\ []) do
-    config = Config.get()
-
-    if Config.configured?() do
-      request(:get, path, config, params: params)
-    else
-      {:error, :not_configured}
-    end
+    send_request(:get, path, params: params)
   end
 
   @doc """
@@ -127,19 +216,36 @@ defmodule Langfuse.HTTP do
   Returns `{:error, :not_configured}` if credentials are not set.
   """
   @impl true
-  @spec post(String.t(), map()) :: response()
+  @spec post(String.t(), map() | list()) :: response()
   def post(path, body) do
-    config = Config.get()
+    request(:post, path, body)
+  end
 
-    if Config.configured?() do
-      request(:post, path, config, json: body)
-    else
-      {:error, :not_configured}
+  @doc false
+  def request(method, path, body) do
+    send_request(method, path, if(is_nil(body), do: [], else: [json: body]))
+  end
+
+  defp send_request(method, path, opts, config \\ Config.get()) do
+    case Config.auth(config) do
+      nil -> {:error, :not_configured}
+      auth -> request(method, path, config, auth, opts)
     end
   end
 
-  defp request(method, path, config, opts) do
-    url = config.host <> path
+  defp request(method, path, config, credentials, opts) do
+    url = String.trim_trailing(config.host, "/") <> path
+
+    {auth, headers} =
+      case credentials do
+        {:bearer, key, id} -> {{:bearer, key}, [{"langfuse-project-id", id}]}
+        {:basic, public, secret} -> {{:basic, "#{public}:#{secret}"}, []}
+      end
+
+    headers =
+      if path == @ingestion_path,
+        do: [{"x-langfuse-ingestion-version", "4"} | headers],
+        else: headers
 
     start_time = System.monotonic_time()
     metadata = %{method: method, path: path, host: config.host}
@@ -156,14 +262,15 @@ defmodule Langfuse.HTTP do
       [
         method: method,
         url: url,
-        auth: {:basic, "#{config.public_key}:#{config.secret_key}"},
+        auth: auth,
+        headers: headers,
         receive_timeout: 30_000
       ]
       |> Keyword.merge(retry_options(config))
       |> Keyword.merge(ssl_options(config))
       |> Keyword.merge(opts)
       |> Req.request()
-      |> handle_response()
+      |> handle_response(path)
 
     duration = System.monotonic_time() - start_time
     duration_ms = System.convert_time_unit(duration, :native, :millisecond)
@@ -182,14 +289,24 @@ defmodule Langfuse.HTTP do
   @doc false
   @spec ssl_options(Config.t()) :: keyword()
   def ssl_options(%{cacertfile: path}) when is_binary(path) do
-    [connect_options: [transport_opts: [cacertfile: path]]]
+    if String.trim(path) == "",
+      do: [],
+      else: [connect_options: [transport_opts: [cacertfile: path]]]
   end
 
   def ssl_options(_config), do: []
 
+  defp retry_otlp?(_, %Req.Response{status: status}), do: status in [408, 429, 502, 503, 504]
+
+  defp retry_otlp?(_, %Req.TransportError{reason: reason}),
+    do: reason in [:econnrefused, :nxdomain]
+
+  defp retry_otlp?(_, %Req.HTTPError{reason: :unprocessed}), do: true
+  defp retry_otlp?(_, _), do: false
+
   defp retry_options(config) do
     [
-      retry: :transient,
+      retry: :safe_transient,
       max_retries: config.max_retries,
       retry_delay: &exponential_backoff/1,
       retry_log_level: :warning
@@ -204,16 +321,22 @@ defmodule Langfuse.HTTP do
     min(delay + jitter, max_delay)
   end
 
-  defp handle_response({:ok, %Req.Response{status: status, body: body}})
+  defp handle_response({:ok, %Req.Response{status: 207, body: body}}, @scores_path),
+    do: {:error, {:rejected_scores, decode(body)}}
+
+  defp handle_response({:ok, %Req.Response{status: 207, body: body}}, @ingestion_path),
+    do: {:error, %{status: 207, body: body}}
+
+  defp handle_response({:ok, %Req.Response{status: status, body: body}}, _path)
        when status in 200..299 do
     {:ok, body}
   end
 
-  defp handle_response({:ok, %Req.Response{status: status, body: body}}) do
+  defp handle_response({:ok, %Req.Response{status: status, body: body}}, _path) do
     {:error, %{status: status, body: body}}
   end
 
-  defp handle_response({:error, reason}) do
+  defp handle_response({:error, reason}, _path) do
     {:error, reason}
   end
 
@@ -222,8 +345,6 @@ defmodule Langfuse.HTTP do
 
   defp maybe_add(params, _key, nil), do: params
   defp maybe_add(params, key, value), do: Keyword.put(params, key, value)
-
-  require Logger
 
   defp debug_log(message) do
     if Config.debug?() do

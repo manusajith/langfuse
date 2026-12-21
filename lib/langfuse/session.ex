@@ -138,10 +138,11 @@ defmodule Langfuse.Session do
     * `:name` - Score name (required).
     * `:value` - Numeric value for numeric or boolean scores.
     * `:string_value` - String value for categorical scores.
-    * `:data_type` - Score type: `:numeric`, `:categorical`, or `:boolean`.
+    * `:timestamp` - Creation `DateTime` (defaults to now).
+    * `:data_type` - Score type: `:numeric`, `:categorical`, `:boolean`, `:text` or `:correction`.
       Auto-inferred if not provided.
     * `:comment` - Free-text comment or reasoning.
-    * `:id` - Custom score ID for idempotent updates.
+    * `:id` - Custom score ID. Reuse both ID and timestamp for updates.
     * `:config_id` - Reference to a score configuration.
 
   ## Examples

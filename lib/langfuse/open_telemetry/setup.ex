@@ -1,49 +1,39 @@
 defmodule Langfuse.OpenTelemetry.Setup do
   @moduledoc """
-  Setup helpers for OpenTelemetry integration with Langfuse.
+  Build configuration in `config/runtime.exs`, before the OpenTelemetry SDK
+  starts. The configuration builders do not mutate application configuration or reconfigure
+  a running exporter. Calling them from `Application.start/2` is too late.
 
-  This module provides convenience functions for configuring OpenTelemetry
-  to work with Langfuse. It supports both the native OTEL export mode and
-  the span processor mode.
+  For direct OTLP export, install `:opentelemetry` and `:opentelemetry_exporter`:
 
-  ## Setup Mode: Native OTEL Export
+      alias Langfuse.OpenTelemetry.Setup
+      config :opentelemetry, Setup.sdk_config(service_name: "my-app")
+      config :opentelemetry_exporter, Setup.exporter_config()
 
-  Send spans directly to Langfuse's OTEL endpoint using the standard exporter:
+  For Langfuse attribute mapping and masking, use this instead:
 
-      Langfuse.OpenTelemetry.Setup.configure_exporter()
+      config :opentelemetry, processors: [Langfuse.OpenTelemetry.Setup.processor_config()]
 
-  This configures `opentelemetry_exporter` to send traces to Langfuse.
-
-  ## Setup Mode: Span Processor
-
-  Use Langfuse's span processor to intercept and convert OTEL spans:
-
-      Langfuse.OpenTelemetry.Setup.register_processor()
-
-  The span processor provides more control over which spans are sent to
-  Langfuse and how they are converted to observations.
-
-  ## Combining Both Modes
-
-  You can use both modes simultaneously - the exporter for complete OTEL
-  compatibility and the processor for custom handling:
-
-      Langfuse.OpenTelemetry.Setup.configure_exporter()
-      Langfuse.OpenTelemetry.Setup.register_processor(filter_fn: &my_filter/1)
-
+  Choose one path per span. Sending the same span through both paths can
+  produce duplicate observations. Native export bypasses SDK masking.
   """
 
+  @compile {:no_warn_undefined, :otel_tracer_provider}
   alias Langfuse.Config
 
   @doc """
   Returns OpenTelemetry exporter configuration for Langfuse.
 
   Generates the configuration needed for `opentelemetry_exporter` to send
-  spans to Langfuse's OTEL ingestion endpoint.
+  spans to Langfuse's OTEL ingestion endpoint. Non-nil options override the environment
+  and applied application configuration. Pass values explicitly if configuring
+  them in the same runtime script. Raises `ArgumentError` without a secret key
+  and either a project ID (preferred) or public key.
 
   ## Options
 
     * `:host` - Langfuse host (default: from config)
+    * `:project_id` - Project ID for bearer authentication (default: from config)
     * `:public_key` - Public API key (default: from config)
     * `:secret_key` - Secret API key (default: from config)
     * `:cacertfile` - Path to a PEM-encoded CA certificate file for self-hosted
@@ -51,71 +41,52 @@ defmodule Langfuse.OpenTelemetry.Setup do
 
   ## Examples
 
-      # Get config for runtime.exs
       config = Langfuse.OpenTelemetry.Setup.exporter_config()
-
-      # Use in config/runtime.exs:
-      config :opentelemetry_exporter,
-        otlp_protocol: config[:otlp_protocol],
-        otlp_endpoint: config[:otlp_endpoint],
-        otlp_headers: config[:otlp_headers],
-        ssl_options: config[:ssl_options]
+      config[:otlp_traces_endpoint]
 
   """
   @spec exporter_config(keyword()) :: keyword()
   def exporter_config(opts \\ []) do
-    config = Config.get()
+    overrides =
+      Map.reject(Map.new(opts), fn
+        {key, value} when key in [:host, :cacertfile] and is_binary(value) ->
+          String.trim(value) == ""
 
-    host = Keyword.get(opts, :host, config.host || "https://cloud.langfuse.com")
-    public_key = Keyword.get(opts, :public_key, config.public_key)
-    secret_key = Keyword.get(opts, :secret_key, config.secret_key)
-    cacertfile = Keyword.get(opts, :cacertfile, config.cacertfile)
+        {_, value} ->
+          is_nil(value)
+      end)
 
-    auth = Base.encode64("#{public_key}:#{secret_key}")
+    config = Map.merge(Config.get(), overrides)
+
+    endpoint = String.trim_trailing(config.host, "/") <> "/api/public/otel"
+
+    auth =
+      case Config.auth(config) do
+        {:basic, public, secret} ->
+          [{"Authorization", "Basic " <> Base.encode64("#{public}:#{secret}")}]
+
+        {:bearer, secret, project_id} ->
+          [{"Authorization", "Bearer #{secret}"}, {"langfuse-project-id", project_id}]
+
+        nil ->
+          raise ArgumentError,
+                "Langfuse credentials require a secret key and a project ID or public key"
+      end
 
     [
       otlp_protocol: :http_protobuf,
-      otlp_endpoint: "#{host}/api/public/otel/v1/traces",
-      otlp_headers: [{"Authorization", "Basic #{auth}"}]
+      otlp_endpoint: endpoint,
+      otlp_traces_endpoint: endpoint <> "/v1/traces",
+      otlp_headers: auth ++ [{"x-langfuse-ingestion-version", "4"}]
     ]
-    |> maybe_put(:ssl_options, exporter_ssl_options(cacertfile))
+    |> maybe_put(:ssl_options, exporter_ssl_options(config.cacertfile))
   end
 
-  @doc """
-  Configures the OpenTelemetry exporter to send to Langfuse.
-
-  This function sets up the `opentelemetry_exporter` application to export
-  spans to Langfuse. Call this during application startup.
-
-  ## Options
-
-    * `:host` - Langfuse host (default: from config)
-    * `:public_key` - Public API key (default: from config)
-    * `:secret_key` - Secret API key (default: from config)
-    * `:cacertfile` - Path to a PEM-encoded CA certificate file for self-hosted
-      Langfuse instances with self-signed certificates (default: from config)
-
-  ## Examples
-
-      # In your application's start/2:
-      def start(_type, _args) do
-        Langfuse.OpenTelemetry.Setup.configure_exporter()
-
-        children = [...]
-        Supervisor.start_link(children, strategy: :one_for_one)
-      end
-
-  """
+  @doc "Deprecated: use `exporter_config/1` in `config/runtime.exs`. Does not reconfigure a running exporter."
+  @deprecated "Use exporter_config/1 in config/runtime.exs before OpenTelemetry starts"
   @spec configure_exporter(keyword()) :: :ok
   def configure_exporter(opts \\ []) do
-    config = exporter_config(opts)
-
-    Application.put_env(:opentelemetry_exporter, :otlp_protocol, config[:otlp_protocol])
-    Application.put_env(:opentelemetry_exporter, :otlp_endpoint, config[:otlp_endpoint])
-    Application.put_env(:opentelemetry_exporter, :otlp_headers, config[:otlp_headers])
-    put_optional_env(:opentelemetry_exporter, :ssl_options, config[:ssl_options])
-
-    :ok
+    Application.put_all_env(opentelemetry_exporter: exporter_config(opts))
   end
 
   @doc """
@@ -128,25 +99,16 @@ defmodule Langfuse.OpenTelemetry.Setup do
 
     * `:enabled` - Whether the processor is active (default: true)
     * `:filter_fn` - Function to filter which spans to process
+    * `:unmapped_attribute_allowlist` - Exact string keys of additional span
+      attributes to export after configured masking (default: `[]`). Only
+      allow data safe to share. Does not expand the baggage allowlist.
 
   ## Examples
 
       # In config/runtime.exs:
       config :opentelemetry,
         processors: [
-          {:otel_batch_processor, %{}},
           Langfuse.OpenTelemetry.Setup.processor_config()
-        ]
-
-      # With filtering:
-      config :opentelemetry,
-        processors: [
-          Langfuse.OpenTelemetry.Setup.processor_config(
-            filter_fn: fn span ->
-              attrs = elem(span, 7)
-              Map.has_key?(attrs, "gen_ai.request.model")
-            end
-          )
         ]
 
   """
@@ -154,7 +116,8 @@ defmodule Langfuse.OpenTelemetry.Setup do
   def processor_config(opts \\ []) do
     config = %{
       enabled: Keyword.get(opts, :enabled, true),
-      filter_fn: Keyword.get(opts, :filter_fn)
+      filter_fn: Keyword.get(opts, :filter_fn),
+      unmapped_attribute_allowlist: Keyword.get(opts, :unmapped_attribute_allowlist, [])
     }
 
     {Langfuse.OpenTelemetry.SpanProcessor, config}
@@ -163,19 +126,10 @@ defmodule Langfuse.OpenTelemetry.Setup do
   @doc """
   Returns OpenTelemetry SDK configuration for use with Langfuse.
 
-  Provides configuration suitable for `config/runtime.exs` that sets up
-  both the standard OTEL batch processor and the Langfuse span processor.
+  Configures only the native batch processor. Use `exporter_config/1` to
+  supply the endpoint and credentials. Do not combine with `processor_config/1`.
 
-  ## Examples
-
-      # In config/runtime.exs:
-      otel_config = Langfuse.OpenTelemetry.Setup.sdk_config()
-
-      config :opentelemetry,
-        resource: otel_config[:resource],
-        span_processor: otel_config[:span_processor],
-        traces_exporter: otel_config[:traces_exporter]
-
+      config :opentelemetry, Langfuse.OpenTelemetry.Setup.sdk_config(service_name: "my-app")
   """
   @spec sdk_config(keyword()) :: keyword()
   def sdk_config(opts \\ []) do
@@ -205,17 +159,20 @@ defmodule Langfuse.OpenTelemetry.Setup do
   """
   @spec status() :: {:ok, map()} | {:error, atom()}
   def status do
-    {:ok,
-     %{
-       opentelemetry_loaded: true,
-       tracer_provider: safe_get_tracer_provider(),
-       langfuse_configured: Config.configured?()
-     }}
+    if Code.ensure_loaded?(:otel_span_processor) do
+      {:ok,
+       %{
+         opentelemetry_loaded: true,
+         tracer_provider: safe_get_tracer_provider(),
+         langfuse_configured: Config.configured?()
+       }}
+    else
+      {:error, :not_available}
+    end
   end
 
   defp safe_get_tracer_provider do
-    :otel_tracer_provider.resource()
-    true
+    :otel_tracer_provider.resource() != :undefined
   rescue
     _ -> false
   catch
@@ -227,7 +184,4 @@ defmodule Langfuse.OpenTelemetry.Setup do
 
   defp maybe_put(config, _key, nil), do: config
   defp maybe_put(config, key, value), do: Keyword.put(config, key, value)
-
-  defp put_optional_env(app, key, nil), do: Application.delete_env(app, key)
-  defp put_optional_env(app, key, value), do: Application.put_env(app, key, value)
 end

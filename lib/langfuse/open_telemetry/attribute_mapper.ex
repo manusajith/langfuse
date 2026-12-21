@@ -20,6 +20,16 @@ defmodule Langfuse.OpenTelemetry.AttributeMapper do
     3. Framework-specific attributes (OpenInference, MLflow)
     4. Generic attributes (lowest priority)
 
+  `session.id` beats `gen_ai.conversation.id`. Within GenAI, request model,
+  input/output messages and input/output token counts beat response model,
+  legacy prompt/completion and prompt/completion token counts. Observation
+  prompt keys beat `langfuse.prompt.name` and `langfuse.prompt.version`.
+  Remaining ties use lexicographically last key, with strings preferred over atom aliases.
+
+  Supported `langfuse.experiment.*` fields are retained under `:extra_attributes`
+  with their original OTLP names and values. This mapper does not mask values;
+  the processor applies masking before export.
+
   ## Trace-Level Attributes
 
   | OpenTelemetry Attribute | Langfuse Field |
@@ -29,8 +39,8 @@ defmodule Langfuse.OpenTelemetry.AttributeMapper do
   | `langfuse.session.id`, `session.id` | `sessionId` |
   | `langfuse.trace.tags` | `tags` |
   | `langfuse.trace.public` | `public` |
-  | `langfuse.trace.input` | `input` |
-  | `langfuse.trace.output` | `output` |
+  | `langfuse.trace.input` | Legacy root input fallback |
+  | `langfuse.trace.output` | Legacy root output fallback |
   | `langfuse.release` | `release` |
   | `langfuse.version` | `version` |
   | `langfuse.environment`, `deployment.environment` | `environment` |
@@ -75,21 +85,67 @@ defmodule Langfuse.OpenTelemetry.AttributeMapper do
 
   """
   @spec map_attributes(map()) :: map()
-  def map_attributes(attributes) when is_map(attributes) do
+  def map_attributes(attributes), do: map_attributes(attributes, [])
+
+  @doc false
+  def map_attributes(attributes, allowlist) when is_map(attributes) do
     attributes
+    |> Enum.sort_by(fn {key, _} -> {priority(to_string(key)), to_string(key), key} end)
     |> Enum.reduce(%{}, fn {key, value}, acc ->
       key_str = to_string(key)
 
       case map_attribute(key_str, value) do
-        nil -> acc
-        {field, mapped_value} -> deep_merge(acc, %{field => mapped_value})
+        nil ->
+          maybe_add_extra(acc, key_str, value, allowlist)
+
+        {field, mapped_value}
+        when field in [:input, :output] or
+               key_str in [
+                 "langfuse.observation.usage_details",
+                 "langfuse.observation.cost_details",
+                 "langfuse.observation.model.parameters"
+               ] ->
+          Map.put(acc, field, mapped_value)
+
+        {field, mapped_value} ->
+          deep_merge(acc, %{field => mapped_value})
       end
     end)
     |> post_process()
   end
 
-  def map_attributes(_), do: %{}
+  def map_attributes(_, _), do: %{}
 
+  defp maybe_add_extra(acc, key, value, allowlist) do
+    if experiment_key?(key) or (is_list(allowlist) and key in allowlist) do
+      Map.update(acc, :extra_attributes, %{key => value}, &Map.put(&1, key, value))
+    else
+      acc
+    end
+  end
+
+  @doc false
+  def experiment_key?("langfuse.experiment." <> key) do
+    key in ~w(id name dataset.id description item.id item.root_observation_id item.version item.expected_output) or
+      String.starts_with?(key, ["metadata.", "item.metadata."])
+  end
+
+  def experiment_key?(_), do: false
+
+  defp priority("langfuse.observation." <> _), do: 5
+  defp priority("langfuse." <> _), do: 4
+
+  defp priority(key)
+       when key in ~w(session.id gen_ai.request.model gen_ai.input.messages gen_ai.output.messages gen_ai.usage.input_tokens gen_ai.usage.output_tokens),
+       do: 3
+
+  defp priority("gen_ai." <> _), do: 2
+  defp priority("model"), do: 0
+  defp priority(_), do: 1
+
+  defp map_attribute("gen_ai.conversation.id", value), do: {:session_id, value}
+  defp map_attribute("gen_ai.input.messages", value), do: {:input, parse_json_or_string(value)}
+  defp map_attribute("gen_ai.output.messages", value), do: {:output, parse_json_or_string(value)}
   defp map_attribute("langfuse.trace.name", value), do: {:trace_name, value}
   defp map_attribute("langfuse.user.id", value), do: {:user_id, value}
   defp map_attribute("user.id", value), do: {:user_id, value}
@@ -119,7 +175,9 @@ defmodule Langfuse.OpenTelemetry.AttributeMapper do
   defp map_attribute("langfuse.observation.output", value),
     do: {:output, parse_json_or_string(value)}
 
-  defp map_attribute("langfuse.observation.level", value), do: {:level, String.upcase(value)}
+  defp map_attribute("langfuse.observation.level", value) when is_binary(value),
+    do: {:level, String.upcase(value)}
+
   defp map_attribute("langfuse.observation.status_message", value), do: {:status_message, value}
 
   defp map_attribute("langfuse.observation.metadata." <> key, value),
@@ -136,6 +194,8 @@ defmodule Langfuse.OpenTelemetry.AttributeMapper do
   defp map_attribute("langfuse.observation.cost_details", value),
     do: {:cost, parse_json_or_string(value)}
 
+  defp map_attribute("langfuse.prompt.name", value), do: {:prompt_name, value}
+  defp map_attribute("langfuse.prompt.version", value), do: {:prompt_version, value}
   defp map_attribute("langfuse.observation.prompt.name", value), do: {:prompt_name, value}
   defp map_attribute("langfuse.observation.prompt.version", value), do: {:prompt_version, value}
 
@@ -234,42 +294,30 @@ defmodule Langfuse.OpenTelemetry.AttributeMapper do
 
   defp parse_json_or_string(value), do: value
 
-  defp normalize_tags(tags) when is_list(tags), do: tags
-  defp normalize_tags(tags) when is_binary(tags), do: String.split(tags, ",")
+  defp normalize_tags(tags) when is_list(tags) do
+    for tag <- tags, is_binary(tag), trimmed = String.trim(tag), trimmed != "", do: trimmed
+  end
+
+  defp normalize_tags(tags) when is_binary(tags), do: normalize_tags(String.split(tags, ","))
   defp normalize_tags(_), do: nil
 
   defp post_process(attrs) do
     attrs
-    |> maybe_build_prompt_messages()
-    |> maybe_build_completion_messages()
+    |> put_messages(:prompt_messages, :input)
+    |> put_messages(:completion_messages, :output)
   end
 
-  defp maybe_build_prompt_messages(%{prompt_messages: messages} = attrs) when is_map(messages) do
-    sorted_messages =
-      messages
-      |> Enum.sort_by(fn {index, _} -> index end)
-      |> Enum.map(fn {_, msg} -> msg end)
+  defp put_messages(attrs, source, field) do
+    case Map.pop(attrs, source) do
+      {messages, rest} when is_map(messages) ->
+        Map.put_new_lazy(rest, field, fn ->
+          messages |> Enum.sort() |> Enum.map(&elem(&1, 1))
+        end)
 
-    attrs
-    |> Map.delete(:prompt_messages)
-    |> Map.put(:input, sorted_messages)
+      _ ->
+        attrs
+    end
   end
-
-  defp maybe_build_prompt_messages(attrs), do: attrs
-
-  defp maybe_build_completion_messages(%{completion_messages: messages} = attrs)
-       when is_map(messages) do
-    sorted_messages =
-      messages
-      |> Enum.sort_by(fn {index, _} -> index end)
-      |> Enum.map(fn {_, msg} -> msg end)
-
-    attrs
-    |> Map.delete(:completion_messages)
-    |> Map.put(:output, sorted_messages)
-  end
-
-  defp maybe_build_completion_messages(attrs), do: attrs
 
   defp deep_merge(left, right) do
     Map.merge(left, right, fn

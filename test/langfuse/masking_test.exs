@@ -2,6 +2,7 @@ defmodule Langfuse.MaskingTest do
   use ExUnit.Case, async: false
 
   alias Langfuse.Masking
+  alias Langfuse.Test.{Helpers, Profile}
 
   setup do
     original_config = Application.get_env(:langfuse, :masking)
@@ -9,7 +10,74 @@ defmodule Langfuse.MaskingTest do
     :ok
   end
 
+  test "without masking nested tuples export as arrays and atoms as plain strings" do
+    Application.put_env(:langfuse, :masking, enabled: false)
+    attrs = Langfuse.OTLP.observation_attributes(%{input: %{arg: {:ok, 5}}, output: :done})
+    assert Helpers.attr(%{attributes: attrs}, "langfuse.observation.output") == "done"
+
+    assert Jason.decode!(Helpers.attr(%{attributes: attrs}, "langfuse.observation.input")) == %{
+             "arg" => ["ok", 5]
+           }
+  end
+
   describe "mask/1" do
+    test "masks the JSON representation of nested structs and fails closed on unknown structs" do
+      Application.put_env(:langfuse, :masking, enabled: true)
+      created = ~U[2026-01-01 00:00:00Z]
+      profile = %Profile{password: "sentinel", created_at: created}
+
+      assert Masking.mask(%{profile: profile, created: created}) == %{
+               profile: %{"password" => "[MASKED]", "created_at" => "2026-01-01T00:00:00Z"},
+               created: "2026-01-01T00:00:00Z"
+             }
+
+      assert Masking.mask(%URI{path: "sentinel"}) == "[MASKED]"
+    end
+
+    test "the shared encoder masks structured OTLP metadata and preserves false IO" do
+      Application.put_env(:langfuse, :masking, enabled: true)
+
+      attrs =
+        Langfuse.OTLP.observation_attributes(%{
+          input: false,
+          metadata: %{"profile" => Jason.encode!(%{password: "sentinel"})}
+        })
+
+      refute Jason.encode!(attrs) =~ "sentinel"
+
+      assert Helpers.attr(%{attributes: attrs}, "langfuse.observation.input") ==
+               "false"
+    end
+
+    test "a custom mask can remove all metadata" do
+      Application.put_env(:langfuse, :masking, enabled: true, mask_fn: fn _ -> nil end)
+      attrs = Langfuse.OTLP.observation_attributes(%{metadata: %{password: "sentinel"}})
+      refute Jason.encode!(attrs) =~ "sentinel"
+    end
+
+    test "masks nested keys inside JSON metadata before exporting" do
+      Application.put_env(:langfuse, :masking, enabled: true)
+      profile = Jason.encode!([%{password: "sentinel", name: "Ada"}])
+
+      {_, [%{body: body}]} =
+        Helpers.capture_events(fn ->
+          trace = Langfuse.trace(name: "test", metadata: %{profile: profile})
+
+          Langfuse.event(trace,
+            name: "event",
+            metadata: %{profile: profile},
+            input: %{timestamp: DateTime.utc_now()}
+          )
+        end)
+
+      refute Jason.encode!(body) =~ "sentinel"
+
+      for scope <- ["trace", "observation"] do
+        value = Helpers.attr(body, "langfuse.#{scope}.metadata.profile")
+        assert Jason.decode!(value) == [%{"password" => "[MASKED]", "name" => "Ada"}]
+      end
+    end
+
     test "returns value unchanged when masking is disabled" do
       Application.put_env(:langfuse, :masking, enabled: false)
 
@@ -58,6 +126,27 @@ defmodule Langfuse.MaskingTest do
                user: %{name: "alice", api_key: "[MASKED]"},
                data: "test"
              }
+    end
+
+    test "masks nested keyword values before converting pairs to arrays" do
+      Application.put_env(:langfuse, :masking, enabled: true, mask_keys: [:credential])
+      input = [user: [credential: "first", credential: "second", contact: "a@example.com"]]
+
+      assert Masking.mask(input) == [
+               [
+                 :user,
+                 [
+                   [:credential, "[MASKED]"],
+                   [:credential, "[MASKED]"],
+                   [:contact, "[MASKED_EMAIL]"]
+                 ]
+               ]
+             ]
+
+      assert Masking.mask([{"CREDENTIAL", "secret"}, {:ok, 5}]) == [
+               ["CREDENTIAL", "[MASKED]"],
+               [:ok, 5]
+             ]
     end
 
     test "masks lists of values" do

@@ -1,7 +1,7 @@
 defmodule Langfuse.MixProject do
   use Mix.Project
 
-  @version "0.2.0"
+  @version "0.3.0"
   @source_url "https://github.com/manusajith/langfuse"
 
   def project do
@@ -37,7 +37,7 @@ defmodule Langfuse.MixProject do
 
   defp deps do
     [
-      {:req, "~> 0.5"},
+      {:req, ">= 0.6.1 and < 1.0.0"},
       {:jason, "~> 1.4"},
       {:telemetry, "~> 1.2"},
       {:opentelemetry_api, "~> 1.4", optional: true},
@@ -46,6 +46,7 @@ defmodule Langfuse.MixProject do
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:mox, "~> 1.1", only: :test},
+      {:stream_data, "~> 1.4", only: :test},
       {:bypass, "~> 2.1", only: :test}
     ]
   end
@@ -58,14 +59,15 @@ defmodule Langfuse.MixProject do
         "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"
       },
       maintainers: ["Manu Ajith"],
-      files: ~w(lib .formatter.exs mix.exs README.md LICENSE CHANGELOG.md)
+      files: ~w(lib docs .formatter.exs mix.exs README.md LICENSE CHANGELOG.md)
     ]
   end
 
   defp docs do
     [
       main: "readme",
-      extras: ["README.md", "CHANGELOG.md", "LICENSE"],
+      extras: ["README.md", "docs/upgrading-to-0.3.md", "CHANGELOG.md", "LICENSE"],
+      groups_for_extras: ["Upgrade guides": ~r/^docs\/upgrading-/],
       source_ref: "v#{@version}",
       source_url: @source_url,
       groups_for_modules: [

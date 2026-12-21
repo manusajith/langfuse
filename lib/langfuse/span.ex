@@ -37,7 +37,7 @@ defmodule Langfuse.Span do
 
   """
 
-  alias Langfuse.{Ingestion, Trace}
+  alias Langfuse.{Observation, OTLP, Trace}
 
   @typedoc "Log level for the observation."
   @type level :: :debug | :default | :warning | :error
@@ -60,8 +60,8 @@ defmodule Langfuse.Span do
   @type observation_type ::
           :span | :agent | :tool | :chain | :retriever | :embedding | :evaluator | :guardrail
 
-  @typedoc "Valid parent types for a span: a trace or another span."
-  @type parent :: Trace.t() | t()
+  @typedoc "Valid parent types for a span."
+  @type parent :: Langfuse.parent()
 
   @typedoc """
   A span struct containing all span attributes.
@@ -72,6 +72,9 @@ defmodule Langfuse.Span do
   @type t :: %__MODULE__{
           id: String.t(),
           trace_id: String.t(),
+          trace: Trace.t(),
+          root_id: String.t(),
+          exported: reference(),
           parent_observation_id: String.t() | nil,
           name: String.t(),
           type: observation_type(),
@@ -85,10 +88,13 @@ defmodule Langfuse.Span do
           version: String.t() | nil
         }
 
-  @enforce_keys [:id, :trace_id, :name, :start_time]
+  @enforce_keys [:id, :trace_id, :trace, :root_id, :name, :start_time, :exported]
   defstruct [
     :id,
     :trace_id,
+    :trace,
+    :root_id,
+    :exported,
     :parent_observation_id,
     :name,
     :start_time,
@@ -103,10 +109,10 @@ defmodule Langfuse.Span do
   ]
 
   @doc """
-  Creates a new span and enqueues it for ingestion.
+  Creates a new span.
 
-  The span is created as a child of the given parent (trace or span).
-  It is immediately queued for asynchronous delivery to Langfuse.
+  The span is created as a child of the given trace, span or generation.
+  It is exported once its end time is set. Open handles are node-local and must not be serialized.
 
   ## Options
 
@@ -124,12 +130,12 @@ defmodule Langfuse.Span do
 
   ## Examples
 
-      iex> trace = Langfuse.Trace.new(name: "test", id: "trace-1")
+      iex> trace = Langfuse.Trace.new(name: "test", id: "0123456789abcdef0123456789abcdef")
       iex> span = Langfuse.Span.new(trace, name: "retrieval")
       iex> span.name
       "retrieval"
       iex> span.trace_id
-      "trace-1"
+      "0123456789abcdef0123456789abcdef"
 
       iex> trace = Langfuse.Trace.new(name: "test")
       iex> span = Langfuse.Span.new(trace,
@@ -146,15 +152,19 @@ defmodule Langfuse.Span do
   @spec new(parent(), keyword()) :: t()
   def new(parent, opts) do
     name = Keyword.fetch!(opts, :name)
-    {trace_id, parent_observation_id} = extract_parent_ids(parent)
+    id = OTLP.id(opts[:id], 8)
+    {trace, root_id, parent_id} = Observation.context(parent, id)
 
     span = %__MODULE__{
-      id: opts[:id] || generate_id(),
-      trace_id: trace_id,
-      parent_observation_id: parent_observation_id,
+      id: id,
+      root_id: root_id,
+      exported: :atomics.new(1, []),
+      trace_id: trace.id,
+      trace: trace,
+      parent_observation_id: parent_id,
       name: name,
       type: opts[:type] || :span,
-      start_time: opts[:start_time] || DateTime.utc_now(),
+      start_time: opts[:start_time] || trace.root_start_time || DateTime.utc_now(),
       end_time: opts[:end_time],
       input: opts[:input],
       output: opts[:output],
@@ -164,12 +174,11 @@ defmodule Langfuse.Span do
       version: opts[:version]
     }
 
-    enqueue_event(span, :create)
-    span
+    Observation.export_if_complete(span)
   end
 
   @doc """
-  Updates an existing span and enqueues the update for ingestion.
+  Updates an existing span locally.
 
   Only the fields provided in `opts` are updated. Other fields retain
   their current values.
@@ -204,21 +213,7 @@ defmodule Langfuse.Span do
 
   """
   @spec update(t(), keyword()) :: t()
-  def update(%__MODULE__{} = span, opts) do
-    updated =
-      span
-      |> maybe_update(:name, opts)
-      |> maybe_update(:end_time, opts)
-      |> maybe_update(:input, opts)
-      |> maybe_update(:output, opts)
-      |> maybe_update(:metadata, opts)
-      |> maybe_update(:level, opts)
-      |> maybe_update(:status_message, opts)
-      |> maybe_update(:version, opts)
-
-    enqueue_event(updated, :update)
-    updated
-  end
+  def update(%__MODULE__{} = span, opts), do: Observation.update(span, opts)
 
   @doc """
   Ends the span by setting its end time to now.
@@ -237,6 +232,8 @@ defmodule Langfuse.Span do
 
   """
   @spec end_span(t()) :: t()
+  def end_span(%__MODULE__{end_time: time} = ended) when not is_nil(time), do: ended
+
   def end_span(%__MODULE__{} = span) do
     update(span, end_time: DateTime.utc_now())
   end
@@ -247,9 +244,9 @@ defmodule Langfuse.Span do
   ## Examples
 
       iex> trace = Langfuse.Trace.new(name: "test")
-      iex> span = Langfuse.Span.new(trace, name: "process", id: "span-123")
+      iex> span = Langfuse.Span.new(trace, name: "process", id: "0123456789abcdef")
       iex> Langfuse.Span.get_id(span)
-      "span-123"
+      "0123456789abcdef"
 
   """
   @spec get_id(t()) :: String.t()
@@ -260,76 +257,12 @@ defmodule Langfuse.Span do
 
   ## Examples
 
-      iex> trace = Langfuse.Trace.new(name: "test", id: "trace-456")
+      iex> trace = Langfuse.Trace.new(name: "test", id: "0123456789abcdef0123456789abcdef")
       iex> span = Langfuse.Span.new(trace, name: "process")
       iex> Langfuse.Span.get_trace_id(span)
-      "trace-456"
+      "0123456789abcdef0123456789abcdef"
 
   """
   @spec get_trace_id(t()) :: String.t()
   def get_trace_id(%__MODULE__{trace_id: trace_id}), do: trace_id
-
-  defp extract_parent_ids(%Trace{id: trace_id}), do: {trace_id, nil}
-  defp extract_parent_ids(%__MODULE__{trace_id: trace_id, id: id}), do: {trace_id, id}
-
-  defp enqueue_event(span, type) do
-    event = %{
-      id: generate_id(),
-      type: event_type(type),
-      timestamp: DateTime.to_iso8601(DateTime.utc_now()),
-      body: to_body(span)
-    }
-
-    Ingestion.enqueue(event)
-  end
-
-  defp event_type(:create), do: "span-create"
-  defp event_type(:update), do: "span-update"
-
-  defp to_body(span) do
-    %{
-      id: span.id,
-      traceId: span.trace_id,
-      name: span.name,
-      startTime: DateTime.to_iso8601(span.start_time)
-    }
-    |> maybe_put(:parentObservationId, span.parent_observation_id)
-    |> maybe_put(:type, type_to_string(span.type))
-    |> maybe_put(:endTime, span.end_time && DateTime.to_iso8601(span.end_time))
-    |> maybe_put(:input, span.input)
-    |> maybe_put(:output, span.output)
-    |> maybe_put(:metadata, span.metadata)
-    |> maybe_put(:level, span.level && level_to_string(span.level))
-    |> maybe_put(:statusMessage, span.status_message)
-    |> maybe_put(:version, span.version)
-    |> maybe_put(:environment, Langfuse.Config.get(:environment))
-  end
-
-  defp type_to_string(:span), do: "SPAN"
-  defp type_to_string(:agent), do: "AGENT"
-  defp type_to_string(:tool), do: "TOOL"
-  defp type_to_string(:chain), do: "CHAIN"
-  defp type_to_string(:retriever), do: "RETRIEVER"
-  defp type_to_string(:embedding), do: "EMBEDDING"
-  defp type_to_string(:evaluator), do: "EVALUATOR"
-  defp type_to_string(:guardrail), do: "GUARDRAIL"
-
-  defp level_to_string(:debug), do: "DEBUG"
-  defp level_to_string(:default), do: "DEFAULT"
-  defp level_to_string(:warning), do: "WARNING"
-  defp level_to_string(:error), do: "ERROR"
-
-  defp maybe_put(map, _key, nil), do: map
-  defp maybe_put(map, key, value), do: Map.put(map, key, value)
-
-  defp maybe_update(span, key, opts) do
-    case Keyword.get(opts, key) do
-      nil -> span
-      value -> Map.put(span, key, value)
-    end
-  end
-
-  defp generate_id do
-    Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
-  end
 end

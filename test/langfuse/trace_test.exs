@@ -3,13 +3,31 @@ defmodule Langfuse.TraceTest do
 
   alias Langfuse.Trace
 
+  test "validates experiments at creation and update" do
+    trace = Trace.new(name: "test")
+
+    for invalid <- [%{}, %{id: "x", name: "test", item_id: " "}, "bad"] do
+      assert_raise ArgumentError, ~r/experiment/, fn ->
+        Trace.new(name: "test", experiment: invalid)
+      end
+
+      assert_raise ArgumentError, ~r/experiment/, fn ->
+        Trace.update(trace, experiment: invalid)
+      end
+    end
+
+    experiment = %{id: "x", name: "test", item_id: "a"}
+    assert Trace.update(trace, experiment: experiment).experiment == experiment
+    assert_raise ArgumentError, ~r/timestamp/, fn -> Trace.new(name: "test", timestamp: 123) end
+  end
+
   describe "new/1" do
     test "creates a trace with required fields" do
       trace = Trace.new(name: "test-trace")
 
       assert trace.name == "test-trace"
       assert is_binary(trace.id)
-      assert String.length(trace.id) == 24
+      assert String.length(trace.id) == 32
       assert %DateTime{} = trace.timestamp
     end
 
@@ -37,9 +55,9 @@ defmodule Langfuse.TraceTest do
     end
 
     test "allows custom id" do
-      trace = Trace.new(name: "test-trace", id: "custom-id-123")
+      trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
 
-      assert trace.id == "custom-id-123"
+      assert trace.id == "0123456789abcdef0123456789abcdef"
     end
 
     test "allows custom timestamp" do
@@ -78,9 +96,9 @@ defmodule Langfuse.TraceTest do
 
   describe "get_id/1" do
     test "returns the trace id" do
-      trace = Trace.new(name: "test", id: "my-trace-id")
+      trace = Trace.new(name: "test", id: "0123456789abcdef0123456789abcdef")
 
-      assert Trace.get_id(trace) == "my-trace-id"
+      assert Trace.get_id(trace) == "0123456789abcdef0123456789abcdef"
     end
   end
 

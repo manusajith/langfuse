@@ -1,7 +1,25 @@
 defmodule Langfuse.OpenTelemetry.TraceContextTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Langfuse.OpenTelemetry.TraceContext
+
+  property "rejects uppercase or zero parent IDs and trailing newlines" do
+    check all(suffix <- string(~c"0123456789abcdef", length: 15), letter <- integer(?a..?f)) do
+      trace_id = "0af7651916cd43dd8448eb211c80319c"
+      parent_id = <<letter>> <> suffix
+      valid = "00-#{trace_id}-#{parent_id}-01"
+      assert {:ok, %{parent_id: ^parent_id}} = TraceContext.extract(%{"traceparent" => valid})
+
+      for invalid <- [
+            "00-#{trace_id}-#{String.upcase(parent_id)}-01",
+            "00-#{trace_id}-0000000000000000-01",
+            valid <> "\n"
+          ] do
+        assert {:error, :invalid_traceparent} = TraceContext.extract(%{"traceparent" => invalid})
+      end
+    end
+  end
 
   describe "extract/1" do
     test "extracts valid traceparent header from list" do
@@ -31,11 +49,19 @@ defmodule Langfuse.OpenTelemetry.TraceContextTest do
       assert context.trace_id == "0af7651916cd43dd8448eb211c80319c"
     end
 
-    test "handles uppercase traceparent values" do
-      headers = [{"traceparent", "00-0AF7651916CD43DD8448EB211C80319C-B7AD6B7169203331-01"}]
+    test "rejects uppercase, zero, non-string and trailing data" do
+      trace = String.duplicate("a", 32)
+      span = String.duplicate("b", 16)
 
-      assert {:ok, context} = TraceContext.extract(headers)
-      assert context.trace_id == "0af7651916cd43dd8448eb211c80319c"
+      for value <- [
+            "00-#{String.upcase(trace)}-#{span}-01",
+            "00-#{trace}-#{String.duplicate("0", 16)}-01",
+            "00-#{String.duplicate("0", 32)}-#{span}-01",
+            "00-#{trace}-#{span}-01\n",
+            123
+          ] do
+        assert {:error, :invalid_traceparent} = TraceContext.extract(%{"traceparent" => value})
+      end
     end
 
     test "extracts tracestate when present" do
@@ -124,20 +150,20 @@ defmodule Langfuse.OpenTelemetry.TraceContextTest do
       assert {"tracestate", "vendor=value"} in headers
     end
 
-    test "pads short trace_id" do
-      headers = TraceContext.inject("abc", "def")
-      [{"traceparent", traceparent}] = headers
-
-      assert traceparent =~ ~r/^00-abc0{29}-def0{13}-01$/
-    end
-
-    test "truncates long trace_id" do
-      long_id = String.duplicate("a", 64)
-      headers = TraceContext.inject(long_id, "b7ad6b7169203331")
-      [{"traceparent", traceparent}] = headers
-
-      [_, trace_id, _, _] = String.split(traceparent, "-")
-      assert String.length(trace_id) == 32
+    test "rejects malformed IDs instead of changing them" do
+      for {field, length} <- [trace_id: 32, span_id: 16],
+          id <- [
+            nil,
+            "abc",
+            String.duplicate("a", length + 1),
+            String.duplicate("0", length),
+            String.duplicate("F", length),
+            String.duplicate("z", length)
+          ] do
+        trace = if field == :trace_id, do: id, else: String.duplicate("a", 32)
+        span = if field == :span_id, do: id, else: String.duplicate("b", 16)
+        assert_raise ArgumentError, ~r/#{field}/, fn -> TraceContext.inject(trace, span) end
+      end
     end
   end
 
@@ -171,8 +197,8 @@ defmodule Langfuse.OpenTelemetry.TraceContextTest do
   describe "child/1" do
     test "preserves trace_id" do
       parent = %{
-        trace_id: "abc123def456",
-        parent_id: "oldspan",
+        trace_id: "0af7651916cd43dd8448eb211c80319c",
+        parent_id: "b7ad6b7169203331",
         trace_flags: 1,
         sampled: true,
         tracestate: nil
@@ -180,15 +206,15 @@ defmodule Langfuse.OpenTelemetry.TraceContextTest do
 
       child = TraceContext.child(parent)
 
-      assert child.trace_id == "abc123def456"
-      assert child.parent_id != "oldspan"
+      assert child.trace_id == "0af7651916cd43dd8448eb211c80319c"
+      assert child.parent_id != "b7ad6b7169203331"
       assert String.length(child.parent_id) == 16
     end
 
     test "preserves trace_flags and sampled" do
       parent = %{
-        trace_id: "abc123",
-        parent_id: "def456",
+        trace_id: "0af7651916cd43dd8448eb211c80319c",
+        parent_id: "b7ad6b7169203331",
         trace_flags: 0,
         sampled: false,
         tracestate: "vendor=value"

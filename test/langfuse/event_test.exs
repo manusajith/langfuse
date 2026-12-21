@@ -5,23 +5,23 @@ defmodule Langfuse.EventTest do
 
   describe "new/2" do
     test "creates an event from a trace" do
-      trace = Trace.new(name: "test-trace", id: "trace-123")
+      trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
       event = Event.new(trace, name: "user-action")
 
       assert event.name == "user-action"
-      assert event.trace_id == "trace-123"
+      assert event.trace_id == "0123456789abcdef0123456789abcdef"
       assert event.parent_observation_id == nil
       assert is_binary(event.id)
       assert %DateTime{} = event.start_time
     end
 
     test "creates an event from a span" do
-      trace = Trace.new(name: "test-trace", id: "trace-123")
-      span = Span.new(trace, name: "parent-span", id: "span-123")
+      trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
+      span = Span.new(trace, name: "parent-span", id: "0123456789abcdef")
       event = Event.new(span, name: "milestone")
 
-      assert event.trace_id == "trace-123"
-      assert event.parent_observation_id == "span-123"
+      assert event.trace_id == "0123456789abcdef0123456789abcdef"
+      assert event.parent_observation_id == "0123456789abcdef"
     end
 
     test "creates an event with optional fields" do
@@ -46,9 +46,9 @@ defmodule Langfuse.EventTest do
 
     test "allows custom id" do
       trace = Trace.new(name: "test-trace")
-      event = Event.new(trace, name: "custom-event", id: "event-123")
+      event = Event.new(trace, name: "custom-event", id: "0123456789abcdef")
 
-      assert event.id == "event-123"
+      assert event.id == "0123456789abcdef"
     end
 
     test "allows custom start_time" do
@@ -71,18 +71,18 @@ defmodule Langfuse.EventTest do
   describe "get_id/1" do
     test "returns the event id" do
       trace = Trace.new(name: "test-trace")
-      event = Event.new(trace, name: "test-event", id: "event-123")
+      event = Event.new(trace, name: "test-event", id: "0123456789abcdef")
 
-      assert Event.get_id(event) == "event-123"
+      assert Event.get_id(event) == "0123456789abcdef"
     end
   end
 
   describe "get_trace_id/1" do
     test "returns the trace id" do
-      trace = Trace.new(name: "test-trace", id: "trace-123")
+      trace = Trace.new(name: "test-trace", id: "0123456789abcdef0123456789abcdef")
       event = Event.new(trace, name: "test-event")
 
-      assert Event.get_trace_id(event) == "trace-123"
+      assert Event.get_trace_id(event) == "0123456789abcdef0123456789abcdef"
     end
   end
 end

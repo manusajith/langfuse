@@ -13,42 +13,26 @@ defmodule Langfuse.OpenTelemetry do
 
   ### Option 1: Native OTEL Export (Simplest)
 
-  Configure OpenTelemetry to export directly to Langfuse:
+  Install `:opentelemetry` and `:opentelemetry_exporter`. Set `LANGFUSE_SECRET_KEY`
+  and either `LANGFUSE_PROJECT_ID` or `LANGFUSE_PUBLIC_KEY` before startup.
+  Native export bypasses Langfuse masking and attribute mapping.
 
       # config/runtime.exs
-      config :opentelemetry_exporter,
-        otlp_protocol: :http_protobuf,
-        otlp_endpoint: System.get_env("LANGFUSE_HOST", "https://cloud.langfuse.com") <>
-                       "/api/public/otel/v1/traces",
-        otlp_headers: [
-          {"Authorization", "Basic " <> Base.encode64(
-            System.get_env("LANGFUSE_PUBLIC_KEY") <> ":" <>
-            System.get_env("LANGFUSE_SECRET_KEY")
-          )}
-        ]
-
-  Or programmatically:
-
-      Langfuse.OpenTelemetry.Setup.configure_exporter()
+      config :opentelemetry, Langfuse.OpenTelemetry.Setup.sdk_config(service_name: "my-app")
+      config :opentelemetry_exporter, Langfuse.OpenTelemetry.exporter_config()
 
   ### Option 2: Span Processor (More Control)
 
-  Use Langfuse's span processor for fine-grained control:
+  In `config/runtime.exs`, use the processor instead of the native exporter to apply SDK masking,
+  translate legacy attributes, and propagate selected OTEL baggage:
 
-      # In your application supervisor
-      Langfuse.OpenTelemetry.Setup.register_processor()
+      config :opentelemetry, processors: [Langfuse.OpenTelemetry.processor_config()]
 
-      # Or with filtering
-      Langfuse.OpenTelemetry.Setup.register_processor(
-        filter_fn: fn span ->
-          attrs = elem(span, 7)
-          Map.has_key?(attrs, "gen_ai.request.model")
-        end
-      )
+  Do not send the same spans through both paths.
 
   ## Attribute Mapping
 
-  The integration automatically maps OpenTelemetry semantic conventions to
+  The span processor maps OpenTelemetry semantic conventions to
   Langfuse fields. See `Langfuse.OpenTelemetry.AttributeMapper` for the
   complete mapping reference.
 
@@ -122,6 +106,7 @@ defmodule Langfuse.OpenTelemetry do
 
   """
 
+  @compile {:no_warn_undefined, :otel_span}
   alias Langfuse.OpenTelemetry.{AttributeMapper, Setup, TraceContext}
 
   @doc """
@@ -140,8 +125,13 @@ defmodule Langfuse.OpenTelemetry do
   @spec extract_ids(term()) :: {String.t(), String.t()} | nil
   def extract_ids(span_ctx) do
     case span_ctx do
-      {trace_id, span_id, _trace_flags, _tracestate, _is_valid}
-      when is_integer(trace_id) and is_integer(span_id) ->
+      ctx when is_tuple(ctx) and elem(ctx, 0) == :span_ctx ->
+        if Code.ensure_loaded?(:otel_span) and :otel_span.is_valid(ctx) do
+          extract_ids({:otel_span.trace_id(ctx), :otel_span.span_id(ctx), nil, nil, true})
+        end
+
+      {trace_id, span_id, _trace_flags, _tracestate, true}
+      when trace_id in 1..0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF and span_id in 1..0xFFFFFFFFFFFFFFFF ->
         {
           format_trace_id(trace_id),
           format_span_id(span_id)
@@ -242,18 +232,11 @@ defmodule Langfuse.OpenTelemetry do
   @spec exporter_config(keyword()) :: keyword()
   defdelegate exporter_config(opts \\ []), to: Setup
 
-  @doc """
-  Configures the OpenTelemetry exporter to send to Langfuse.
-
-  Delegates to `Langfuse.OpenTelemetry.Setup.configure_exporter/1`.
-
-  ## Examples
-
-      Langfuse.OpenTelemetry.configure_exporter()
-
-  """
+  @deprecated "Use exporter_config/1 in config/runtime.exs before OpenTelemetry starts"
   @spec configure_exporter(keyword()) :: :ok
-  defdelegate configure_exporter(opts \\ []), to: Setup
+  def configure_exporter(opts \\ []) do
+    Application.put_all_env(opentelemetry_exporter: exporter_config(opts))
+  end
 
   @doc """
   Returns the span processor configuration for OpenTelemetry.

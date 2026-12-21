@@ -23,6 +23,7 @@ defmodule Langfuse.Config do
 
   These environment variables override application config:
 
+    * `LANGFUSE_PROJECT_ID` - Project ID for Bearer authentication
     * `LANGFUSE_PUBLIC_KEY` - API public key
     * `LANGFUSE_SECRET_KEY` - API secret key
     * `LANGFUSE_HOST` - Langfuse server URL
@@ -31,17 +32,19 @@ defmodule Langfuse.Config do
 
   ## Configuration Options
 
-    * `:public_key` - Langfuse API public key (required for API calls)
+    * `:project_id` - Project ID for Bearer authentication
+    * `:public_key` - Public key for Basic authentication when no project ID is set
     * `:secret_key` - Langfuse API secret key (required for API calls)
     * `:host` - Langfuse server URL. Defaults to `"https://cloud.langfuse.com"`.
     * `:environment` - Environment name for filtering in Langfuse dashboard.
       Common values: `"production"`, `"staging"`, `"development"`.
     * `:flush_interval` - Interval in milliseconds between automatic flushes.
       Defaults to 5,000 (5 seconds).
+    * `:max_queue_size` - Maximum buffered events (default 2048).
     * `:batch_size` - Maximum events per batch before automatic flush.
       Defaults to 100.
-    * `:max_retries` - Maximum retry attempts for failed requests.
-      Defaults to 3.
+    * `:max_retries` - Maximum retries for transient failures on reads and OTLP
+      exports. Defaults to 3. Scores and other mutations are not retried.
     * `:enabled` - Whether tracing is enabled. Defaults to `true`.
       Set to `false` to disable all tracing (useful for tests).
     * `:debug` - Whether debug logging is enabled. Defaults to `false`.
@@ -62,8 +65,6 @@ defmodule Langfuse.Config do
 
   """
 
-  use GenServer
-
   @default_host "https://cloud.langfuse.com"
   @default_flush_interval 5_000
   @default_batch_size 100
@@ -71,11 +72,13 @@ defmodule Langfuse.Config do
 
   defstruct [
     :public_key,
+    :project_id,
     :secret_key,
     :host,
     :environment,
     :flush_interval,
     :batch_size,
+    :max_queue_size,
     :max_retries,
     :enabled,
     :debug,
@@ -85,27 +88,23 @@ defmodule Langfuse.Config do
   @typedoc """
   Configuration struct containing all SDK settings.
 
-  The struct is populated on application start from application config
+  The struct is populated on demand from application config
   and environment variables.
   """
   @type t :: %__MODULE__{
           public_key: String.t() | nil,
+          project_id: String.t() | nil,
           secret_key: String.t() | nil,
           host: String.t(),
           environment: String.t() | nil,
           flush_interval: pos_integer(),
           batch_size: pos_integer(),
+          max_queue_size: pos_integer(),
           max_retries: non_neg_integer(),
           enabled: boolean(),
           debug: boolean(),
           cacertfile: String.t() | nil
         }
-
-  @doc false
-  def start_link(opts \\ []) do
-    name = Keyword.get(opts, :name, __MODULE__)
-    GenServer.start_link(__MODULE__, opts, name: name)
-  end
 
   @doc """
   Returns the current configuration struct.
@@ -118,9 +117,7 @@ defmodule Langfuse.Config do
 
   """
   @spec get() :: t()
-  def get do
-    GenServer.call(__MODULE__, :get)
-  end
+  def get, do: load_config()
 
   @doc """
   Returns a specific configuration value by key.
@@ -135,10 +132,13 @@ defmodule Langfuse.Config do
 
   """
   @spec get(atom()) :: term()
-  def get(key) when is_atom(key) do
-    config = get()
-    Map.get(config, key)
-  end
+  def get(:environment), do: get_value(:environment, "LANGFUSE_ENVIRONMENT")
+  def get(:enabled), do: get_boolean(:enabled, true)
+  def get(:debug), do: get_boolean(:debug, false)
+  def get(:max_queue_size), do: get_integer(:max_queue_size) || 2048
+  def get(:batch_size), do: get_integer(:batch_size) || @default_batch_size
+  def get(:flush_interval), do: get_integer(:flush_interval) || @default_flush_interval
+  def get(key) when is_atom(key), do: Map.get(get(), key)
 
   @doc """
   Returns whether tracing is enabled.
@@ -159,7 +159,7 @@ defmodule Langfuse.Config do
   @doc """
   Returns whether API credentials are configured.
 
-  Returns `true` if both `:public_key` and `:secret_key` are set.
+  Returns `true` if `:secret_key` and either `:project_id` or `:public_key` are set.
 
   ## Examples
 
@@ -168,10 +168,24 @@ defmodule Langfuse.Config do
 
   """
   @spec configured?() :: boolean()
-  def configured? do
-    config = get()
-    not is_nil(config.public_key) and not is_nil(config.secret_key)
+  def configured?, do: not is_nil(auth(get()))
+
+  @doc false
+  def auth(config) do
+    cond do
+      blank?(config.secret_key) -> nil
+      not blank?(config.project_id) -> {:bearer, config.secret_key, config.project_id}
+      not blank?(config.public_key) -> {:basic, config.public_key, config.secret_key}
+      true -> nil
+    end
   end
+
+  @doc false
+  def destination(config) do
+    :crypto.hash(:sha256, :erlang.term_to_binary({config.host, auth(config)}))
+  end
+
+  defp blank?(value), do: not is_binary(value) or String.trim(value) == ""
 
   @doc """
   Returns whether debug logging is enabled.
@@ -190,63 +204,40 @@ defmodule Langfuse.Config do
     get(:debug)
   end
 
-  @doc """
-  Reloads configuration from application environment.
-
-  This is primarily useful for testing when you need to change
-  configuration values at runtime.
-
-  ## Examples
-
-      Application.put_env(:langfuse, :host, "https://custom.langfuse.com")
-      Langfuse.Config.reload()
-
-  """
+  @doc "Retained for compatibility. Configuration changes are now read directly."
   @spec reload() :: :ok
-  def reload do
-    GenServer.call(__MODULE__, :reload)
-  end
-
-  @impl true
-  def init(_opts) do
-    config = load_config()
-    {:ok, config}
-  end
-
-  @impl true
-  def handle_call(:get, _from, config) do
-    {:reply, config, config}
-  end
-
-  def handle_call(:reload, _from, _config) do
-    new_config = load_config()
-    {:reply, :ok, new_config}
-  end
+  def reload, do: :ok
 
   defp load_config do
     %__MODULE__{
       public_key: get_value(:public_key, "LANGFUSE_PUBLIC_KEY"),
+      project_id: get_value(:project_id, "LANGFUSE_PROJECT_ID"),
       secret_key: get_value(:secret_key, "LANGFUSE_SECRET_KEY"),
-      host: get_value(:host, "LANGFUSE_HOST") || @default_host,
-      environment: get_value(:environment, "LANGFUSE_ENVIRONMENT"),
-      flush_interval: get_integer(:flush_interval) || @default_flush_interval,
-      batch_size: get_integer(:batch_size) || @default_batch_size,
+      host: String.trim_trailing(get_value(:host, "LANGFUSE_HOST") || @default_host, "/"),
+      environment: get(:environment),
+      flush_interval: get(:flush_interval),
+      batch_size: get(:batch_size),
+      max_queue_size: get(:max_queue_size),
       max_retries: get_integer(:max_retries) || @default_max_retries,
-      enabled: get_boolean(:enabled, true),
-      debug: get_boolean(:debug, false),
+      enabled: get(:enabled),
+      debug: get(:debug),
       cacertfile: get_value(:cacertfile, "LANGFUSE_CACERTFILE")
     }
   end
 
   defp get_value(key, env_var) do
-    System.get_env(env_var) || Application.get_env(:langfuse, key)
+    Enum.find([System.get_env(env_var), Application.get_env(:langfuse, key)], &(not blank?(&1)))
   end
 
   defp get_integer(key) do
-    case Application.get_env(:langfuse, key) do
-      nil -> nil
-      val when is_integer(val) -> val
-      val when is_binary(val) -> String.to_integer(val)
+    value = Application.get_env(:langfuse, key)
+    parsed = if is_binary(value), do: Integer.parse(value), else: {value, ""}
+    min = if key == :max_retries, do: 0, else: 1
+
+    case parsed do
+      {nil, ""} -> nil
+      {n, ""} when is_integer(n) and n >= min -> n
+      _ -> raise ArgumentError, "expected :#{key} to be an integer >= #{min}"
     end
   end
 
